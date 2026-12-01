@@ -1,14 +1,18 @@
 import {
   check,
+  DEFAULT_HTML_FILENAME,
   UUID,
   DOCUMENT_LIMITS,
   bytes,
   documentModel,
+  htmlDocumentPath,
+  parseHtmlDocumentPath,
   validatePublicDocument,
   validatePublicComment,
 } from "./document-model.mjs";
 
 const DOCUMENT_JSON_LIMIT = 8 * Math.max(DOCUMENT_LIMITS.markdown, DOCUMENT_LIMITS.html);
+const AGENT_REVIEW_EXPORT_LIMIT = 2 * DOCUMENT_LIMITS.total;
 
 export function documentLocation(reference, base) {
   let url;
@@ -21,6 +25,16 @@ export function documentLocation(reference, base) {
       !url.password,
     "Use an HTTP(S) document link",
   );
+  const htmlRoute = parseHtmlDocumentPath(url.pathname);
+  if (htmlRoute) {
+    return {
+      id: htmlRoute.id,
+      base: url.origin,
+      url: `${url.origin}${url.pathname}`,
+      expectedHash: htmlRoute.hash,
+      expectedFilename: htmlRoute.filename,
+    };
+  }
   const id =
     url.searchParams.get("id") ??
     /^\/api\/v1\/documents\/([^/]+)$/.exec(url.pathname)?.[1];
@@ -77,6 +91,20 @@ export async function collectDocumentReviews(
     await readDocumentJson(await request("")),
   );
   check(document.id === location.id, "Invalid document response");
+  if (location.expectedHash !== undefined) {
+    check(
+      document.format === "threadshare-document@v2" &&
+        document.revision.startsWith(location.expectedHash) &&
+        (document.filename ?? DEFAULT_HTML_FILENAME) ===
+          location.expectedFilename,
+      "Document was not found",
+      404,
+    );
+  }
+  const canonicalUrl =
+    document.format === "threadshare-document@v2"
+      ? `${location.base}${htmlDocumentPath(document)}`
+      : location.url;
   const text =
     document.format === "threadshare-document@v1"
       ? documentModel(document.markdown).text
@@ -100,10 +128,16 @@ export async function collectDocumentReviews(
         page.comments.length <= limit,
       "Invalid review response",
     );
-    for (const comment of page.comments) {
-      if (document.format === "threadshare-document@v1")
+    if (document.format === "threadshare-document@v2") {
+      check(
+        page.comments.length === 0 && !page.hasMore && page.nextCursor === null,
+        "Invalid review response",
+      );
+    } else {
+      for (const comment of page.comments) {
         validatePublicComment(comment, document, text);
-      byId.set(comment.commentId, comment);
+        byId.set(comment.commentId, comment);
+      }
     }
     cursor = page.nextCursor;
     hasMore = page.hasMore;
@@ -121,7 +155,7 @@ export async function collectDocumentReviews(
   return {
     format: "threadshare-document-review@v1",
     document,
-    url: location.url,
+    url: canonicalUrl,
     collectionStartedAt,
     collectionFinishedAt: new Date().toISOString(),
     startCursor: initialCursor,
@@ -201,7 +235,7 @@ export async function documentAgentResponse(request, service) {
   });
   const body = formatDocumentReview(report);
   check(
-    bytes(body).length <= 32 * 1024 * 1024,
+    bytes(body).length <= AGENT_REVIEW_EXPORT_LIMIT,
     "Review export exceeds limit",
     413,
   );

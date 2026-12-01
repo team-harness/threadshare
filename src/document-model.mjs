@@ -12,9 +12,48 @@ export const DOCUMENT_LIMITS = Object.freeze({
 export const ANCHOR_VERSION = "document-anchor-text@1";
 export const DOCUMENT_RENDERER = "document-renderer@1";
 export const HTML_DOCUMENT_RENDERER = "html-document-renderer@1";
+export const DEFAULT_HTML_FILENAME = "index.html";
+export const HTML_FILENAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.html?$/;
+const HTML_DOCUMENT_PATH =
+  /^\/html\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})-([0-9a-f]{8})\/([A-Za-z0-9][A-Za-z0-9._-]{0,119}\.html?)$/;
 export const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const DIGEST = /^[0-9a-f]{64}$/;
+export function isValidHtmlFilename(name) {
+  return (
+    typeof name === "string" &&
+    HTML_FILENAME.test(name) &&
+    !name.includes("..")
+  );
+}
+export function normalizeHtmlFilename(name) {
+  const base = String(name ?? "").split(/[\\/]/).pop() ?? "";
+  const match = /^(.*?)(\.html?)$/i.exec(base);
+  const ext = (match?.[2] ?? ".html").toLowerCase();
+  const stem = (match?.[1] ?? base)
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[._-]+|[._-]+$/g, "")
+    .slice(0, 120)
+    .replace(/[._-]+$/g, "");
+  const candidate = `${stem || "index"}${ext}`;
+  return isValidHtmlFilename(candidate) ? candidate : `index${ext}`;
+}
+export function htmlDocumentPath({ id, revision, filename }) {
+  check(
+    UUID.test(id ?? "") && DIGEST.test(revision ?? ""),
+    "Invalid HTML document identity",
+  );
+  const safeName = filename ?? DEFAULT_HTML_FILENAME;
+  check(isValidHtmlFilename(safeName), "Invalid HTML filename");
+  return `/html/${id}-${revision.slice(0, 8)}/${safeName}`;
+}
+export function parseHtmlDocumentPath(pathname) {
+  const match = HTML_DOCUMENT_PATH.exec(pathname ?? "");
+  if (!match || match[3].includes("..")) return null;
+  return { id: match[1], hash: match[2], filename: match[3] };
+}
 export const bytes = (value) => new TextEncoder().encode(value);
 export const escapeHtml = (value) =>
   String(value).replace(
@@ -211,25 +250,46 @@ export function validateAnchor(text, anchor) {
 export function validatePublicDocument(doc) {
   check(doc && typeof doc === "object" && !Array.isArray(doc));
   if (doc.format === "threadshare-document@v2") {
-    exactKeys(doc, [
-      "format",
-      "id",
-      "title",
-      "revision",
-      "createdAt",
-      "expiresAt",
-      "revocable",
-      "renderer",
-      "textVersion",
-      "assets",
-      "html",
-    ]);
+    exactKeys(
+      doc,
+      [
+        "format",
+        "id",
+        "title",
+        "filename",
+        "revision",
+        "createdAt",
+        "expiresAt",
+        "revocable",
+        "renderer",
+        "textVersion",
+        "assets",
+        "html",
+      ],
+      [
+        "format",
+        "id",
+        "title",
+        "revision",
+        "createdAt",
+        "expiresAt",
+        "revocable",
+        "renderer",
+        "textVersion",
+        "assets",
+        "html",
+      ],
+    );
     check(
       UUID.test(doc.id) &&
         DIGEST.test(doc.revision) &&
         doc.renderer === HTML_DOCUMENT_RENDERER &&
         doc.textVersion === null,
       "Unsupported document rendering version",
+    );
+    check(
+      doc.filename === undefined || isValidHtmlFilename(doc.filename),
+      "Invalid HTML filename",
     );
     check(
       typeof doc.title === "string" &&

@@ -423,21 +423,29 @@ test("rejects a declared oversized body before reading it", async () => {
   assert.equal(bodyRead, false);
 });
 
-test("allows document gateway bodies up to 32 MiB and rejects the next byte", async () => {
+test("allows HTML upload gateway bodies up to 32 MiB and rejects the next byte", async () => {
   const { handler } = createTestHandler();
+  const htmlUploadPath = `/api/v1/documents/${crypto.randomUUID()}/uploads/html`;
   const atLimit = await handler({
-    rawPath: "/api/v1/documents/missing",
-    httpMethod: "GET",
+    rawPath: htmlUploadPath,
+    httpMethod: "PUT",
     body: "x".repeat(32 * 1024 * 1024),
   });
   assert.equal(atLimit.statusCode, 404);
 
   const overLimit = await handler({
-    rawPath: "/api/v1/documents/missing",
-    httpMethod: "GET",
+    rawPath: htmlUploadPath,
+    httpMethod: "PUT",
     body: "x".repeat(32 * 1024 * 1024 + 1),
   });
   assert.equal(overLimit.statusCode, 413);
+
+  const nonHtmlOverLimit = await handler({
+    rawPath: "/api/v1/documents/uploads",
+    httpMethod: "POST",
+    body: "x".repeat(4 * 1024 * 1024 + 1),
+  });
+  assert.equal(nonHtmlOverLimit.statusCode, 413);
 });
 
 test("logs storage failures while returning a stable JSON error", async () => {

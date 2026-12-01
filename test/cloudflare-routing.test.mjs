@@ -88,6 +88,12 @@ test("routes negotiated Viewer documents through the Worker before static assets
   const deniedFrame = await server.fetch("/document.html?frame=flowchart", { method: "POST" });
   assert.equal(deniedFrame.status, 405);
 
+  const missingHtml = await server.fetch(`/html/${ID}-deadbeef/share.html`);
+  assert.equal(missingHtml.status, 404);
+  assert.match(missingHtml.headers.get("content-type") ?? "", /^text\/plain\b/);
+  const deniedHtml = await server.fetch(`/html/${ID}-deadbeef/share.html`, { method: "POST" });
+  assert.equal(deniedHtml.status, 405);
+
   const builtHtml = await readFile(path.join(root, "dist", "index.html"), "utf8");
   const assetPath = /(?:src|href)="(\/assets\/[^"]+)"/u.exec(builtHtml)?.[1];
   assert.ok(assetPath, "the production build must reference a hashed static asset");

@@ -35,7 +35,7 @@ Treat `threadshare <command> --help` as the canonical parameter reference; this 
   candidates, then show one digest-bound approval batch before preparing and promoting it.
 - “Create a reusable Skill” means inspect existing Skills and approved Memory before historical Turns,
   propose an evidence-bound Skill, and assemble it for a provider only after promotion.
-- “Read this Threadshare link” means route document links (`/document`, `/document.html`, or
+- “Read this Threadshare link” means route document links (`/document`, `/document.html`, `/html/...`, or
   `/api/v1/documents/:id`) through `threadshare document read/reviews`; conversation links use
   `threadshare read`. Prefer the bounded Agent representation unless structured fields are needed.
   “Revoke it” requires an explicit request and the exact capability token, using the matching command family.
@@ -62,7 +62,7 @@ Summarize applied changes and remaining questions. Publishing the revised file i
 and requires authorization; never claim to update the immutable old link or migrate its comments.
 
 HTML v2 previews use `threadshare-document.v2.schema.json`, a 32 MiB UTF-8 `html` payload, and a
-native sandboxed H5 page with scripts enabled but without `allow-same-origin`. The preview response supplies its own restrictive response-header CSP. HTML documents do not support anchored comments. Agent and CLI readable output
+dedicated `/html/<uuid>-<hash>/<filename>` URL served directly as native sandboxed HTML (never inside an iframe) with scripts enabled, no `allow-same-origin`, `frame-ancestors 'none'`, and an Agent `Link` alternate header. HTML documents do not support anchored comments. Agent and CLI readable output
 JSON-quotes HTML content.
 
 Protocol references: [Markdown document and comment schema](../../schema/threadshare-document.v1.schema.json)

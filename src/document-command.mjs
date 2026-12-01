@@ -4,9 +4,12 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import {
   DOCUMENT_LIMITS as LIMITS,
+  DEFAULT_HTML_FILENAME,
   check,
   documentModel,
+  htmlDocumentPath,
   imageMetadata,
+  normalizeHtmlFilename,
   sha256,
   UUID,
   validatePublicDocument,
@@ -66,23 +69,35 @@ export async function prepareDocument(file, { assetRoot } = {}) {
     extension === ".html" || extension === ".htm" ? LIMITS.html : LIMITS.markdown,
   );
   if (extension === ".html" || extension === ".htm") {
+    check(
+      assetRoot === undefined,
+      "--asset-root is only supported for Markdown documents",
+    );
     let html;
     try {
       html = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(primaryBytes);
     } catch {
       check(false, "HTML must be UTF-8");
     }
-    const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
-    const title = (titleMatch?.[1] ?? path.basename(file, extension))
+    const strippedComments = html.replace(/<!--[\s\S]*?-->/g, "");
+    const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(strippedComments);
+    const extractedTitle = (titleMatch?.[1] ?? "")
       .replace(/<[^>]+>/g, "")
-      .trim()
+      .replace(/\s+/g, " ")
+      .trim();
+    const title = (extractedTitle || path.basename(file, extension).trim() || "Document")
       .slice(0, 200)
-      .replace(/[\uD800-\uDBFF]$/, "") || "Document";
+      .replace(/[\uD800-\uDBFF]$/, "");
+    const filename = normalizeHtmlFilename(path.basename(file));
     return {
       kind: "html",
       declaration: {
         title,
-        html: { sha256: await sha256(primaryBytes), bytes: primaryBytes.length },
+        html: {
+          sha256: await sha256(primaryBytes),
+          bytes: primaryBytes.length,
+          filename,
+        },
         assets: [],
       },
       htmlBytes: primaryBytes,
@@ -247,7 +262,10 @@ export async function runDocumentCommand(action, reference, options = {}) {
           valid: true,
           title: declaration.title,
           ...(prepared.kind === "html"
-            ? { htmlBytes: htmlBytes.length }
+            ? {
+                htmlBytes: htmlBytes.length,
+                filename: declaration.html.filename,
+              }
             : { markdownBytes: markdownBytes.length }),
           kind: prepared.kind,
           localImages: declaration.assets.length,
@@ -296,7 +314,26 @@ export async function runDocumentCommand(action, reference, options = {}) {
           declaration.assets.find((item) => item.sha256 === digest).contentType,
         );
     }
-    const url = `${endpoint.origin}/document.html?id=${upload.id}`;
+    const expectedRevision = await sha256(
+      JSON.stringify(
+        prepared.kind === "html"
+          ? { html: declaration.html, renderer: HTML_DOCUMENT_RENDERER }
+          : {
+              markdown: declaration.markdown,
+              assets: declaration.assets,
+              renderer: DOCUMENT_RENDERER,
+              textVersion: ANCHOR_VERSION,
+            },
+      ),
+    );
+    const url =
+      prepared.kind === "html"
+        ? `${endpoint.origin}${htmlDocumentPath({
+            id: upload.id,
+            revision: expectedRevision,
+            filename: declaration.html.filename,
+          })}`
+        : `${endpoint.origin}/document.html?id=${upload.id}`;
     let published;
     try {
       const response = await request(`${base}/${upload.id}/publish`, {
@@ -315,19 +352,15 @@ export async function runDocumentCommand(action, reference, options = {}) {
             : Number.isFinite(expires) &&
               expires > Date.now() &&
               expires <= Date.now() + options.expiresInSeconds * 1000) &&
-          published.revision ===
-            (await sha256(
-              JSON.stringify(
-                prepared.kind === "html"
-                  ? { html: declaration.html, renderer: HTML_DOCUMENT_RENDERER }
-                  : {
-                      markdown: declaration.markdown,
-                      assets: declaration.assets,
-                      renderer: DOCUMENT_RENDERER,
-                      textVersion: ANCHOR_VERSION,
-                    },
-              ),
-            )),
+          published.revision === expectedRevision &&
+          (prepared.kind !== "html" ||
+            published.path === undefined ||
+            published.path ===
+              htmlDocumentPath({
+                id: upload.id,
+                revision: expectedRevision,
+                filename: declaration.html.filename,
+              })),
         "Document publication could not be verified",
       );
     } catch (error) {
@@ -388,6 +421,16 @@ export async function runDocumentCommand(action, reference, options = {}) {
         await request(`${location.base}/api/v1/documents/${location.id}`, {}),
       ),
     );
+    check(doc.id === location.id, "Invalid document response");
+    if (location.expectedHash !== undefined) {
+      check(
+        doc.format === "threadshare-document@v2" &&
+          doc.revision.startsWith(location.expectedHash) &&
+          (doc.filename ?? DEFAULT_HTML_FILENAME) === location.expectedFilename,
+        "Document was not found",
+        404,
+      );
+    }
     check(
       (doc.format === "threadshare-document@v1" && typeof doc.markdown === "string") ||
         (doc.format === "threadshare-document@v2" && typeof doc.html === "string"),

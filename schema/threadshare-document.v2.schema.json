@@ -21,6 +21,10 @@
     "format": { "const": "threadshare-document@v2" },
     "id": { "type": "string", "format": "uuid" },
     "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "filename": {
+      "type": "string",
+      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._-]{0,119}\\.html?$"
+    },
     "revision": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "createdAt": { "type": "string", "format": "date-time" },
     "expiresAt": { "type": ["string", "null"], "format": "date-time" },
@@ -28,6 +32,6 @@
     "renderer": { "const": "html-document-renderer@1" },
     "textVersion": { "type": "null" },
     "assets": { "type": "array", "maxItems": 0 },
-    "html": { "type": "string", "minLength": 1, "maxLength": 4194304 }
+    "html": { "type": "string", "minLength": 1, "maxLength": 33554432 }
   }
 }

@@ -98,10 +98,10 @@ test("CLI shares a frozen Markdown/image snapshot, reads and revokes through HTT
     404,
   );
 });
-test("CLI shares an HTML snapshot and keeps Agent output inert", async (t) => {
+test("CLI shares an HTML snapshot at /html/<uuid>-<hash>/<filename> and keeps Agent output inert", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "document-html-cli-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "preview.html");
+  const file = path.join(dir, "share.html");
   const html = "<!doctype html><html><head><title>Preview</title></head><body><h1>Hello</h1><script>window.parent.postMessage('bad','*')</script></body></html>";
   await writeFile(file, html);
   const service = createDocumentService(memoryStore());
@@ -138,10 +138,30 @@ test("CLI shares an HTML snapshot and keeps Agent output inert", async (t) => {
     );
   const dry = await cli("share", file, "--dry-run", "--json", "--url", base);
   assert.equal(dry.kind, "html");
+  assert.equal(dry.filename, "share.html");
   assert.equal(dry.htmlBytes, Buffer.byteLength(html));
-  const shared = await cli("share", file, "--json", "--url", base);
+  await assert.rejects(
+    prepareDocument(file, { assetRoot: dir }),
+    /--asset-root is only supported for Markdown documents/,
+  );
+  const shared = await cli("share", file, "--revoke", "--json", "--url", base);
+  const expectedUrl = `${base}/html/${shared.id}-${shared.revision.slice(0, 8)}/share.html`;
+  assert.equal(shared.url, expectedUrl);
+  const nativeResponse = await fetch(shared.url);
+  assert.equal(nativeResponse.status, 200);
+  assert.match(nativeResponse.headers.get("content-type") ?? "", /^text\/html\b/);
+  assert.match(
+    nativeResponse.headers.get("content-security-policy") ?? "",
+    /sandbox allow-scripts/,
+  );
+  assert.match(
+    nativeResponse.headers.get("content-security-policy") ?? "",
+    /frame-ancestors 'none'/,
+  );
+  assert.equal(await nativeResponse.text(), html);
   const read = await cli("read", shared.url, "--format", "json");
   assert.equal(read.format, "threadshare-document@v2");
+  assert.equal(read.filename, "share.html");
   assert.equal(read.html, html);
   const markdown = await exec(process.execPath, [
     "bin/threadshare.mjs",
@@ -153,6 +173,7 @@ test("CLI shares an HTML snapshot and keeps Agent output inert", async (t) => {
   ]);
   assert.equal(JSON.parse(markdown.stdout), html);
   const reviews = await cli("reviews", shared.url, "--format", "json");
+  assert.equal(reviews.url, expectedUrl);
   assert.deepEqual(reviews.comments, []);
   assert.equal(reviews.complete, true);
   const put = await fetch(
@@ -164,6 +185,15 @@ test("CLI shares an HTML snapshot and keeps Agent output inert", async (t) => {
     },
   );
   assert.equal(put.status, 409);
+  const revoked = await cli(
+    "revoke",
+    shared.url,
+    "--token",
+    shared.revokeToken,
+    "--json",
+  );
+  assert.equal(revoked.revoked, true);
+  assert.equal((await fetch(shared.url)).status, 404);
 });
 test("asset-root is explicit, realpath bounded, and bytes are frozen before upload", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "document-assets-"));

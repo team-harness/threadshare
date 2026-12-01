@@ -304,7 +304,11 @@ for (const adapter of ["r2", "oss", "oss-native"])
     const htmlUpload = await (
       await call(`${root}/uploads`, "POST", {
         title: "Adapter HTML",
-        html: { sha256: await sha256(html), bytes: Buffer.byteLength(html) },
+        html: {
+          sha256: await sha256(html),
+          bytes: Buffer.byteLength(html),
+          filename: "share.html",
+        },
         assets: [],
         expiresInSeconds: 60,
         revokeTokenSha256: await sha256(htmlRevokeToken),
@@ -324,59 +328,89 @@ for (const adapter of ["r2", "oss", "oss-native"])
       ),
     );
     assert.equal(htmlPut.status, 204);
-    assert.equal(
-      (
-        await call(
-          `${root}/${htmlUpload.id}/publish`,
-          "POST",
-          undefined,
-          htmlUpload.uploadToken,
-        )
-      ).status,
-      201,
+    const htmlPublishResponse = await call(
+      `${root}/${htmlUpload.id}/publish`,
+      "POST",
+      undefined,
+      htmlUpload.uploadToken,
     );
+    assert.equal(htmlPublishResponse.status, 201);
+    const htmlPublished = await htmlPublishResponse.json();
+    const htmlPath = `/html/${htmlUpload.id}-${htmlPublished.revision.slice(0, 8)}/share.html`;
+    assert.equal(htmlPublished.filename, "share.html");
+    assert.equal(htmlPublished.path, htmlPath);
     const htmlDoc = await (await call(`${root}/${htmlUpload.id}`)).json();
     assert.equal(htmlDoc.format, "threadshare-document@v2");
+    assert.equal(htmlDoc.filename, "share.html");
     assert.equal(htmlDoc.html, html);
-    const htmlMetadata = await call(`${root}/${htmlUpload.id}/metadata`);
-    assert.equal(htmlMetadata.status, 200);
-    assert.equal((await htmlMetadata.json()).html, undefined);
     const htmlPreview = await call(`${root}/${htmlUpload.id}/html`);
     assert.equal(htmlPreview.status, 200);
     assert.match(
       htmlPreview.headers.get("content-security-policy") ?? "",
       /sandbox allow-scripts/,
     );
+    assert.match(
+      htmlPreview.headers.get("content-security-policy") ?? "",
+      /frame-ancestors 'none'/,
+    );
     assert.equal(await htmlPreview.text(), html);
-    const nativeHtml = await call(`/document.html?id=${htmlUpload.id}`);
+    const nativeHtml = await call(htmlPath);
     assert.equal(nativeHtml.status, 200);
     assert.match(nativeHtml.headers.get("content-type") ?? "", /^text\/html\b/);
     assert.match(
       nativeHtml.headers.get("content-security-policy") ?? "",
       /sandbox allow-scripts/,
     );
+    assert.match(
+      nativeHtml.headers.get("content-security-policy") ?? "",
+      /frame-ancestors 'none'/,
+    );
     assert.equal(nativeHtml.headers.get("vary"), "Accept");
+    assert.equal(
+      nativeHtml.headers.get("link"),
+      `<${htmlPath}?format=agent>; rel="alternate"; type="text/markdown"`,
+    );
     assert.equal(await nativeHtml.text(), html);
-    const nativeHead = await call(`/document.html?id=${htmlUpload.id}`, "HEAD");
+    const nativeHead = await call(htmlPath, "HEAD");
     assert.equal(nativeHead.status, 200);
     assert.equal(await nativeHead.text(), "");
-    const htmlAgent = await call(`/document.html?id=${htmlUpload.id}&format=agent`);
+    assert.equal(
+      (await call(`/html/${htmlUpload.id}-00000000/share.html`)).status,
+      404,
+    );
+    assert.equal(
+      (
+        await call(
+          `/html/${htmlUpload.id}-${htmlPublished.revision.slice(0, 8)}/other.html`,
+        )
+      ).status,
+      404,
+    );
+    const htmlAgent = await call(`${htmlPath}?format=agent`);
     assert.equal(htmlAgent.status, 200);
     assert.match(htmlAgent.headers.get("content-type") ?? "", /text\/markdown/);
-    assert.match(await htmlAgent.text(), /JSON-quoted HTML/);
+    const htmlAgentText = await htmlAgent.text();
+    assert.match(htmlAgentText, /JSON-quoted HTML/);
+    assert.match(htmlAgentText, new RegExp(htmlPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.equal(
+      (await call(`/html/${htmlUpload.id}-00000000/share.html?format=agent`))
+        .status,
+      404,
+    );
     const markdownViewer = await call(`/document.html?id=${upload.id}`);
     assert.equal(markdownViewer.status, 200);
     assert.match(await markdownViewer.text(), /viewer/);
-    assert.equal(
-      (await call(`/document.html?id=${crypto.randomUUID()}`)).status,
-      404,
+    const missingMarkdownViewer = await call(
+      `/document.html?id=${crypto.randomUUID()}`,
     );
+    assert.equal(missingMarkdownViewer.status, 200);
+    assert.match(await missingMarkdownViewer.text(), /viewer/);
     assert.deepEqual(
       (await (await call(`${root}/${htmlUpload.id}/comments`)).json()).comments,
       [],
     );
     time += 60000;
-    assert.equal((await call(`/document.html?id=${htmlUpload.id}`)).status, 404);
+    assert.equal((await call(htmlPath)).status, 404);
     assert.equal(
       (
         await call(
@@ -388,9 +422,8 @@ for (const adapter of ["r2", "oss", "oss-native"])
       ).status,
       204,
     );
-    assert.equal((await call(`/document.html?id=${htmlUpload.id}`)).status, 404);
+    assert.equal((await call(htmlPath)).status, 404);
     assert.equal((await call(`${root}/${upload.id}`)).status, 404);
-    assert.equal((await call(`/document.html?id=${upload.id}`)).status, 404);
     await sweepDocuments(store, { now: () => time });
     assert.equal(await store.get(`documents/${upload.id}/markdown.txt`), null);
     assert.ok(await store.get(`documents/${upload.id}/revoked.json`));

@@ -1,5 +1,6 @@
 import {
   ANCHOR_VERSION,
+  DEFAULT_HTML_FILENAME,
   DOCUMENT_RENDERER,
   DOCUMENT_LIMITS as LIMITS,
   HTML_DOCUMENT_RENDERER,
@@ -8,6 +9,9 @@ import {
   bytes,
   check,
   exactKeys,
+  htmlDocumentPath,
+  isValidHtmlFilename,
+  parseHtmlDocumentPath,
   sha256,
   documentModel,
   imageMetadata,
@@ -21,7 +25,7 @@ const headers = {
   "referrer-policy": "no-referrer",
 };
 const HTML_DOCUMENT_CSP =
-  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'";
+  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'";
 const reply = (status, value) =>
   new Response(value === undefined ? null : JSON.stringify(value), {
     status,
@@ -33,62 +37,6 @@ const decode = (raw) =>
     : JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
 const keyFor = (id, suffix) => `documents/${id}/${suffix}`;
 const missing = () => check(false, "Document was not found", 404);
-
-// Resolve the public document URL to a native HTML response when its immutable
-// snapshot is an HTML document. Markdown documents continue to use the Review
-// Viewer, and Agent negotiation is handled by the caller before this helper.
-export async function nativeHtmlDocumentResponse(request, service) {
-  const url = new URL(request.url);
-  const id = url.searchParams.get("id");
-  if (!UUID.test(id ?? "")) return null;
-  const metadataUrl = new URL(`/api/v1/documents/${id}/metadata`, url);
-  const metadata = await service(
-    new Request(metadataUrl, {
-      method: "GET",
-      headers: { accept: "application/json" },
-    }),
-  );
-  if (!metadata) return null;
-  if (metadata.status !== 200) {
-    if (request.method === "HEAD")
-      return new Response(null, {
-        status: metadata.status,
-        headers: metadata.headers,
-      });
-    return metadata;
-  }
-  let document;
-  try {
-    document = await metadata.json();
-  } catch {
-    return new Response(null, {
-      status: 500,
-      headers: { ...headers, "content-type": JSON_TYPE },
-    });
-  }
-  if (
-    !document ||
-    typeof document !== "object" ||
-    Array.isArray(document) ||
-    document.id !== id
-  )
-    return new Response(null, {
-      status: 500,
-      headers: { ...headers, "content-type": JSON_TYPE },
-    });
-  if (document.format === "threadshare-document@v1") return null;
-  if (document.format !== "threadshare-document@v2")
-    return new Response(null, {
-      status: 500,
-      headers: { ...headers, "content-type": JSON_TYPE },
-    });
-  return service(
-    new Request(new URL(`/api/v1/documents/${id}/html`, url), {
-      method: request.method,
-      headers: request.headers,
-    }),
-  );
-}
 
 async function boundedBody(request, limit) {
   const length = request.headers.get("content-length");
@@ -175,13 +123,17 @@ function validateDeclaration(value) {
     "Declare exactly one Markdown or HTML payload",
   );
   if (value.html !== undefined) {
-    exactKeys(value.html, ["sha256", "bytes"]);
+    exactKeys(value.html, ["sha256", "bytes", "filename"], ["sha256", "bytes"]);
     size(value.html, LIMITS.html);
     check(
-      !value.assets || (Array.isArray(value.assets) && value.assets.length === 0),
+      value.html.filename === undefined ||
+        isValidHtmlFilename(value.html.filename),
+      "Invalid HTML filename",
+    );
+    check(
+      Array.isArray(value.assets) && value.assets.length === 0,
       "HTML documents cannot declare image assets",
     );
-    value.assets = [];
   } else {
     exactKeys(value.markdown, ["sha256", "bytes"]);
     size(value.markdown, LIMITS.markdown);
@@ -340,6 +292,55 @@ export function createDocumentService(
   }
   return async function handleDocument(request) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/html/")) {
+      if (!["GET", "HEAD"].includes(request.method))
+        return new Response(
+          request.method === "HEAD" ? null : "Method not allowed",
+          {
+            status: 405,
+            headers: {
+              ...headers,
+              allow: "GET, HEAD",
+              "content-type": "text/plain; charset=utf-8",
+            },
+          },
+        );
+      try {
+        const parsed = parseHtmlDocumentPath(url.pathname);
+        if (!parsed) return missing();
+        const doc = await available(parsed.id);
+        if (
+          doc.format !== "threadshare-document@v2" ||
+          !doc.revision.startsWith(parsed.hash) ||
+          (doc.filename ?? DEFAULT_HTML_FILENAME) !== parsed.filename
+        )
+          return missing();
+        return new Response(
+          request.method === "HEAD" ? null : await htmlBytes(parsed.id),
+          {
+            headers: {
+              ...headers,
+              "content-type": "text/html; charset=utf-8",
+              "content-security-policy": HTML_DOCUMENT_CSP,
+              link: `<${url.pathname}?format=agent>; rel="alternate"; type="text/markdown"`,
+              vary: "Accept",
+            },
+          },
+        );
+      } catch (error) {
+        if (!error.status) logger.error("Document operation failed");
+        const status = error.status ?? 500;
+        const text = error.status ? error.message : "Unable to process document";
+        return new Response(request.method === "HEAD" ? null : text, {
+          status,
+          headers: {
+            ...headers,
+            "content-type": "text/plain; charset=utf-8",
+            vary: "Accept",
+          },
+        });
+      }
+    }
     const route = /^\/api\/v1\/documents(?:\/([^/]+))?(.*)$/.exec(url.pathname);
     if (!route) return null;
     try {
@@ -502,6 +503,7 @@ export function createDocumentService(
               format: "threadshare-document@v2",
               id,
               title: upload.title,
+              filename: upload.html.filename ?? DEFAULT_HTML_FILENAME,
               revision,
               createdAt: upload.createdAt,
               expiresAt: upload.expiresAt,
@@ -534,6 +536,9 @@ export function createDocumentService(
           revision,
           expiresAt: doc.expiresAt,
           revocable: doc.revocable,
+          ...(isHtml
+            ? { filename: doc.filename, path: htmlDocumentPath(doc) }
+            : {}),
         });
       }
       if (request.method === "DELETE" && tail === "") {
@@ -549,8 +554,6 @@ export function createDocumentService(
         return reply(204);
       }
       const doc = await available(id);
-      if (request.method === "GET" && tail === "/metadata")
-        return reply(200, doc);
       if (request.method === "GET" && tail === "")
         return reply(
           200,
@@ -560,14 +563,17 @@ export function createDocumentService(
         );
       if (["GET", "HEAD"].includes(request.method) && tail === "/html") {
         check(doc.format === "threadshare-document@v2", "HTML was not declared", 404);
-        return new Response(request.method === "HEAD" ? null : await html(id), {
-          headers: {
-            ...headers,
-            "content-type": "text/html; charset=utf-8",
-            "content-security-policy": HTML_DOCUMENT_CSP,
-            vary: "Accept",
+        return new Response(
+          request.method === "HEAD" ? null : await htmlBytes(id),
+          {
+            headers: {
+              ...headers,
+              "content-type": "text/html; charset=utf-8",
+              "content-security-policy": HTML_DOCUMENT_CSP,
+              vary: "Accept",
+            },
           },
-        });
+        );
       }
       if (request.method === "GET" && /^\/assets\/[0-9a-f]{64}$/.test(tail)) {
         const digest = tail.split("/").at(-1);
@@ -584,14 +590,6 @@ export function createDocumentService(
         });
       }
       if (request.method === "GET" && tail === "/comments") {
-        if (doc.format === "threadshare-document@v2")
-          return reply(200, {
-            format: "threadshare-document-comments@v1",
-            revision: doc.revision,
-            comments: [],
-            nextCursor: null,
-            hasMore: false,
-          });
         check(
           [...url.searchParams.keys()].every((k) =>
             ["cursor", "limit"].includes(k),
@@ -607,6 +605,14 @@ export function createDocumentService(
           cursor === null || (cursor.length > 0 && cursor.length <= 4096),
           "Invalid cursor",
         );
+        if (doc.format === "threadshare-document@v2")
+          return reply(200, {
+            format: "threadshare-document-comments@v1",
+            revision: doc.revision,
+            comments: [],
+            nextCursor: null,
+            hasMore: false,
+          });
         const result = await comments(id, cursor, Number(limitText));
         await available(id);
         return reply(200, { ...result, revision: doc.revision });

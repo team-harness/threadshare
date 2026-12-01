@@ -169,7 +169,7 @@ threadshare document reviews '<文档链接>' --format agent
 
 本地 PNG/JPEG/WebP/GIF 图片随文档上传；外部图片由读者点击后加载。链接对应固定快照，修改本地文档后重新分享即可获得新链接。评论只追加、不编辑删除。需要撤销时，请在分享时安全保存 `revokeToken`。
 
-`.html` 和 `.htm` 文件作为 `threadshare-document@v2` 分享，UTF-8 正文上限为 32 MiB。`/document.html?id=<uuid>` 直接返回没有 `allow-same-origin`、仅允许脚本执行的原生 sandbox H5 页面，响应头带有限制网络、表单、外部 frame、object 和 base 的 CSP。HTML 预览不提供选区评论；Agent 和 CLI 的 Markdown 输出会把 HTML 内容 JSON 引用为数据。
+`.html` 和 `.htm` 文件作为 `threadshare-document@v2` 分享，UTF-8 正文上限为 32 MiB。例如分享 `share.html` 后，返回独立地址 `/html/<uuid>-<hash>/share.html`，打开即为原生 HTML（不通过 iframe 嵌套），响应头带有无 `allow-same-origin`、含 `frame-ancestors 'none'` 的严格 CSP，以及 Agent `Link` alternate 头。HTML 预览不提供选区评论；Agent 和 CLI 的 Markdown 输出会把 HTML 内容 JSON 引用为数据。
 
 CLI 与服务端都需要包含本次文档分享更新；源码实现不会自动升级已安装的 npm 包或部署托管服务。部署、大小限制及 Agent 导出见[文档分享手册](https://github.com/team-harness/threadshare/blob/main/docs/document-sharing-guide.md)，完整参数通过 `threadshare document --help` 发现。
 
@@ -352,18 +352,19 @@ POST   /api/v1/documents/uploads                 -> {id, uploadToken, uploadExpi
 PUT    /api/v1/documents/:id/uploads/markdown     -> 204
 PUT    /api/v1/documents/:id/uploads/html         -> 204
 PUT    /api/v1/documents/:id/uploads/assets/:sha  -> 204
-POST   /api/v1/documents/:id/publish              -> {id, revision, expiresAt, revocable}
+POST   /api/v1/documents/:id/publish              -> {id, revision, expiresAt, revocable[, filename, path]}
 GET    /api/v1/documents/:id                      -> threadshare-document@v1 或 @v2
-GET    /api/v1/documents/:id/html                 -> 原始 HTML v2 预览，响应头带 CSP
+GET    /api/v1/documents/:id/html                 -> 原始 HTML v2 快照，响应头带 CSP
 GET    /api/v1/documents/:id/assets/:sha          -> 声明过的图片字节
 GET    /api/v1/documents/:id/comments             -> threadshare-document-comments@v1
 GET    /api/v1/documents/:id/comments/:commentId  -> threadshare-document-comment@v1
 PUT    /api/v1/documents/:id/comments/:commentId  -> 新建 201 / 相同重试 200 / 冲突 409
 DELETE /api/v1/documents/:id                      -> Bearer 撤销凭证有效时返回 204
-Viewer                                          -> /document.html?id=<uuid>#comment-<commentId>（Markdown）
+Markdown Viewer                                 -> /document.html?id=<uuid>#comment-<commentId>
+原生 HTML                                       -> /html/<uuid>-<hash>/<filename>
 ```
 
-先声明上传：JSON 在 `markdown: {sha256, bytes}` 与 `html: {sha256, bytes}` 中二选一。Markdown 可带 `assets: [{source, sha256, bytes, contentType}]`，HTML 必须为空数组。可选的 `expiresInSeconds`、`revokeTokenSha256` 也放在 JSON 中，不使用聊天分享的生命周期请求头。
+先声明上传：JSON 在 `markdown: {sha256, bytes}` 与 `html: {sha256, bytes[, filename]}` 中二选一。Markdown 可带 `assets: [{source, sha256, bytes, contentType}]`，HTML 必须为空数组。可选的 `expiresInSeconds`、`revokeTokenSha256` 也放在 JSON 中，不使用聊天分享的生命周期请求头。
 
 上传声明的字节并发布时使用 `Authorization: Bearer <uploadToken>`。上传凭证一小时后到期，与撤销凭证相互独立。发布前会核验 Markdown 和全部本地图片，或核验 HTML 的 UTF-8 和摘要，通过后快照才可读取。HTML 正文存储在 `html.txt`，不会插入父 Viewer DOM。
 

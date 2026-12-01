@@ -176,8 +176,8 @@ chooses to load them. Each link is a fixed snapshot: edit locally and share agai
 Comments are append-only. To revoke a share, save its `revokeToken` privately when sharing.
 
 HTML files (`.html` and `.htm`) are uploaded as `threadshare-document@v2` snapshots with a 32 MiB UTF-8
-limit. The shared `/document.html?id=<uuid>` URL serves the snapshot as a native response with a restrictive CSP and scripts enabled without
-`allow-same-origin`. HTML snapshots do not support text anchors or comments. Agent and CLI Markdown output
+limit. Sharing `share.html` returns a dedicated `/html/<uuid>-<hash>/share.html` URL that serves the
+snapshot directly as a native HTML response (never inside an iframe) with a restrictive CSP (`sandbox allow-scripts`, `frame-ancestors 'none'`, no `allow-same-origin`) and an Agent `Link` alternate header. HTML snapshots do not support text anchors or comments. Agent and CLI Markdown output
 JSON-quotes HTML so shared markup remains data instead of executable output.
 
 The CLI and server must both include the document-sharing update; this source change does not update an
@@ -365,18 +365,19 @@ POST   /api/v1/documents/uploads                 -> {id, uploadToken, uploadExpi
 PUT    /api/v1/documents/:id/uploads/markdown     -> 204
 PUT    /api/v1/documents/:id/uploads/html         -> 204
 PUT    /api/v1/documents/:id/uploads/assets/:sha  -> 204
-POST   /api/v1/documents/:id/publish              -> {id, revision, expiresAt, revocable}
+POST   /api/v1/documents/:id/publish              -> {id, revision, expiresAt, revocable[, filename, path]}
 GET    /api/v1/documents/:id                      -> threadshare-document@v1 or @v2
-GET    /api/v1/documents/:id/html                 -> raw HTML v2 preview with response-header CSP
+GET    /api/v1/documents/:id/html                 -> raw HTML v2 snapshot with response-header CSP
 GET    /api/v1/documents/:id/assets/:sha          -> declared image bytes
 GET    /api/v1/documents/:id/comments             -> threadshare-document-comments@v1
 GET    /api/v1/documents/:id/comments/:commentId  -> threadshare-document-comment@v1
 PUT    /api/v1/documents/:id/comments/:commentId  -> 201 new / 200 identical retry / 409 conflict
 DELETE /api/v1/documents/:id                      -> 204 with a valid Bearer revoke capability
-Viewer                                          -> /document.html?id=<uuid>#comment-<commentId> (Markdown)
+Markdown Viewer                                 -> /document.html?id=<uuid>#comment-<commentId>
+Native HTML                                     -> /html/<uuid>-<hash>/<filename>
 ```
 
-Create an upload declaration with either `markdown: {sha256, bytes}` or `html: {sha256, bytes}`. Markdown declarations may include `assets: [{source, sha256, bytes, contentType}]`; HTML declarations must use an empty asset list. Optional `expiresInSeconds` and `revokeTokenSha256` belong in this JSON, not the conversation lifecycle headers.
+Create an upload declaration with either `markdown: {sha256, bytes}` or `html: {sha256, bytes[, filename]}`. Markdown declarations may include `assets: [{source, sha256, bytes, contentType}]`; HTML declarations must use an empty asset list. Optional `expiresInSeconds` and `revokeTokenSha256` belong in this JSON, not the conversation lifecycle headers.
 
 Upload the declared bytes and publish using `Authorization: Bearer <uploadToken>`. The upload token expires after one hour and is separate from the revoke token. Publishing validates the Markdown and all local images, or validates UTF-8 HTML, before exposing the snapshot. HTML is stored as `html.txt` and is never inserted into the parent Viewer DOM.
 

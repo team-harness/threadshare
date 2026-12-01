@@ -28,11 +28,12 @@ import {
 } from "../src/agent-transcript.mjs";
 import staticAssets from "./static-assets";
 import { documentOssStore } from './document-oss-store';
-import { createDocumentService, nativeHtmlDocumentResponse, sweepDocuments } from '../src/document-service.mjs';
+import { createDocumentService, sweepDocuments } from '../src/document-service.mjs';
 import { documentAgentResponse } from '../src/document-read.mjs';
 import { FLOWCHART_FRAME_CSP, FLOWCHART_FRAME_HTML } from '../document-viewer/frame-html.mjs';
 
-const DOCUMENT_REQUEST_MAX_BYTES = 32 * 1024 * 1024;
+const DOCUMENT_DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
+const DOCUMENT_HTML_UPLOAD_MAX_BYTES = 32 * 1024 * 1024;
 
 type Environment = Record<string, string | undefined>;
 type StaticAssets = Record<
@@ -390,7 +391,7 @@ export function createHandler({
           onProgress: (cursor) => store.saveMaintenanceCursor(cursor), logger });
         return json(200, result, false);
       }
-      if (path.startsWith('/api/v1/documents') || ['/document.html', '/document'].includes(path)) {
+      if (path.startsWith('/api/v1/documents') || ['/document.html', '/document'].includes(path) || path.startsWith('/html/')) {
         if (path === '/document.html' && searchParams.get('frame') === 'flowchart') {
           if (!['GET', 'HEAD'].includes(method)) return viewerMethodNotAllowed();
           return { statusCode: 200, headers: {
@@ -399,7 +400,11 @@ export function createHandler({
             'content-security-policy': FLOWCHART_FRAME_CSP,
           }, body: method === 'HEAD' ? undefined : FLOWCHART_FRAME_HTML };
         }
-        if (event.body && Buffer.byteLength(event.body, event.isBase64Encoded ? 'base64' : 'utf8') > DOCUMENT_REQUEST_MAX_BYTES) {
+        const maxDocumentBytes =
+          method === 'PUT' && /^\/api\/v1\/documents\/[^/]+\/uploads\/html$/.test(path)
+            ? DOCUMENT_HTML_UPLOAD_MAX_BYTES
+            : DOCUMENT_DEFAULT_MAX_BYTES;
+        if (event.body && Buffer.byteLength(event.body, event.isBase64Encoded ? 'base64' : 'utf8') > maxDocumentBytes) {
           return json(413, { error: 'Document request is too large' }, false);
         }
         // Explicit public origin also supports gateways that rewrite Host.
@@ -421,18 +426,28 @@ export function createHandler({
         if (path.startsWith('/api/')) response = await service(request) ?? new Response(null, { status: 404 });
         else if (!['GET', 'HEAD'].includes(method)) return viewerMethodNotAllowed();
         else if (selectAgentTranscript(searchParams, acceptHeader(event))) response = await documentAgentResponse(request, service);
-        else {
-          const nativeHtml = await nativeHtmlDocumentResponse(request, service);
-          if (nativeHtml) response = nativeHtml;
-          else {
-            const result = staticResponse('/document.html', method, assets, searchParams);
-            result.headers['cache-control'] = 'no-store'; result.headers.vary = 'Accept';
-            result.headers['referrer-policy'] = 'no-referrer';
-            result.headers['content-security-policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: http:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
-            return result;
-          }
+        else if (path.startsWith('/html/')) {
+          response = (await service(request)) ?? new Response(method === 'HEAD' ? null : 'Document was not found', {
+            status: 404,
+            headers: {
+              'cache-control': 'no-store',
+              'content-type': 'text/plain; charset=utf-8',
+              'x-content-type-options': 'nosniff',
+              'referrer-policy': 'no-referrer',
+            },
+          });
+        } else {
+          const result = staticResponse('/document.html', method, assets, searchParams);
+          result.headers['cache-control'] = 'no-store'; result.headers.vary = 'Accept';
+          result.headers['referrer-policy'] = 'no-referrer';
+          result.headers['content-security-policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: http:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+          return result;
         }
-        return { statusCode: response.status, headers: Object.fromEntries(response.headers), body: Buffer.from(await response.arrayBuffer()) };
+        return {
+          statusCode: response.status,
+          headers: Object.fromEntries(response.headers),
+          body: method === 'HEAD' ? undefined : Buffer.from(await response.arrayBuffer()),
+        };
       }
       if (path === "/api/v1/shares") {
         if (method === "OPTIONS") {
@@ -517,7 +532,7 @@ export function createHandler({
       return staticResponse(path, method, assets, searchParams);
     } catch (error) {
       logger.error("Threadshare API request failed", error);
-      if (['/document.html', '/document'].includes(path)) return { statusCode: error.status ?? 500, headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' }, body: method === 'HEAD' ? undefined : 'Document unavailable' };
+      if (['/document.html', '/document'].includes(path) || path.startsWith('/html/')) return { statusCode: error.status ?? 500, headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' }, body: method === 'HEAD' ? undefined : 'Document unavailable' };
       if (agentSelected) return agentResponse(method, 500);
       return json(500, { error: "Unable to process shared history" }, method !== "DELETE");
     }

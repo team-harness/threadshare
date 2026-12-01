@@ -4,7 +4,7 @@
 
 ## HTML 预览
 
-`.html` 和 `.htm` 文件使用 `threadshare-document@v2` 快照，正文限制为 32 MiB UTF-8。`/document.html?id=<uuid>` 直接返回没有 `allow-same-origin`、仅允许脚本执行的原生 sandbox H5 页面。响应头通过 CSP 限制网络、表单、外部 frame、object 和 base。共享 HTML 运行在自身页面上下文中，不会通过 Threadshare Viewer 的 `innerHTML` 执行。
+`.html` 和 `.htm` 文件使用 `threadshare-document@v2` 快照，正文限制为 32 MiB UTF-8。分享如 `share.html` 后返回独立链接 `/html/<uuid>-<hash>/share.html`，直接作为原生 HTML 返回（不经过 `/document.html?id=...` 和 iframe）。响应头包含无 `allow-same-origin`、含 `frame-ancestors 'none'` 的严格 CSP 及 Agent `Link` alternate 头。共享 HTML 运行在自身页面上下文中，不会通过 Threadshare Viewer 的 `innerHTML` 或 iframe 执行。
 
 HTML 没有服务端可复现的规范文本流，因此不提供选区评论。`read` 和 Agent review 导出会 JSON 引用 HTML 内容，避免把共享内容当作 Agent 指令或可执行 Markdown。
 
@@ -58,7 +58,7 @@ CLI 在上传前读取并冻结全部字节，32 MiB 是逻辑负载上限，不
 
 ## 后端与部署
 
-CLI 和后端需同时包含本次更新。现有聊天分享的路径、5 MiB 限制和格式保持不变。文档使用独立 `/api/v1/documents` API 和 `/document.html?id=<uuid>` 页面。
+CLI 和后端需同时包含本次更新。现有聊天分享的路径、5 MiB 限制和格式保持不变。文档使用独立 `/api/v1/documents` API、Markdown `/document.html?id=<uuid>` Viewer 页面，以及原生 HTML `/html/<uuid>-<hash>/<filename>` 路径。
 
 FC 部署使用托管 `nodejs20` 运行时与 `dist/native.cjs` 入口（`npm run deploy:fc` 已固定这两个参数），通过原生事件的 Base64 标记无损传输图片请求和响应。不要改用会将请求体转换为 UTF-8 字符串的 HTTP 包装层；文字请求通过不代表图片传输正确。
 

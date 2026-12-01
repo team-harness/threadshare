@@ -21,7 +21,7 @@ import {
   mergeVary,
   selectAgentTranscript,
 } from "./src/agent-transcript.mjs";
-import { createDocumentService, nativeHtmlDocumentResponse, sweepDocuments } from './src/document-service.mjs';
+import { createDocumentService, sweepDocuments } from './src/document-service.mjs';
 import { documentR2Store } from './src/document-r2-store.mjs';
 import { documentAgentResponse } from './src/document-read.mjs';
 import { FLOWCHART_FRAME_CSP, FLOWCHART_FRAME_HTML } from './document-viewer/frame-html.mjs';
@@ -188,7 +188,7 @@ export function createWorker({ now = Date.now }: WorkerOptions = {}) {
     },
     async fetch(request, env): Promise<Response> {
       const url = new URL(request.url);
-      if (url.pathname.startsWith('/api/v1/documents') || ['/document.html', '/document'].includes(url.pathname)) {
+      if (url.pathname.startsWith('/api/v1/documents') || ['/document.html', '/document'].includes(url.pathname) || url.pathname.startsWith('/html/')) {
         const service = createDocumentService(documentR2Store(env.THREADSHARE_BUCKET), { now });
         if (url.pathname.startsWith('/api/')) return (await service(request)) ?? jsonResponse(404, { error: 'Not found' });
         if (!['GET', 'HEAD'].includes(request.method)) return viewerMethodNotAllowed();
@@ -201,10 +201,19 @@ export function createWorker({ now = Date.now }: WorkerOptions = {}) {
         }
         if (selectAgentTranscript(url.searchParams, request.headers.get('accept') ?? undefined)) {
           try { return await documentAgentResponse(request, service); }
-          catch (error) { return new Response('Document unavailable', { status: error.status ?? 500, headers: { 'cache-control': 'no-store' } }); }
+          catch (error) { return new Response(request.method === 'HEAD' ? null : 'Document unavailable', { status: error.status ?? 500, headers: { 'cache-control': 'no-store' } }); }
         }
-        const nativeHtml = await nativeHtmlDocumentResponse(request, service);
-        if (nativeHtml) return nativeHtml;
+        if (url.pathname.startsWith('/html/')) {
+          return (await service(request)) ?? new Response(request.method === 'HEAD' ? null : 'Document was not found', {
+            status: 404,
+            headers: {
+              'cache-control': 'no-store',
+              'content-type': 'text/plain; charset=utf-8',
+              'x-content-type-options': 'nosniff',
+              'referrer-policy': 'no-referrer',
+            },
+          });
+        }
         const asset = await env.ASSETS.fetch(request);
         const headers = new Headers(asset.headers);
         headers.set('cache-control', 'no-store'); headers.set('vary', 'Accept');

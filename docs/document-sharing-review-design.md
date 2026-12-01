@@ -109,7 +109,7 @@ anchor = `{textVersion,start,end,exact,prefix,suffix}`，prefix/suffix 各最多
 
 v1 不支持对图片像素框选，读者可在图片说明段落发表评论。渲染器升级必须保留旧 anchor 版本的解释方式；无法定位时显示引用与“无法定位”，不猜测另一个段落。重叠但不相同的选区保留独立组，高亮避免覆盖破坏 DOM；用 Range/overlay 或同等非破坏式实现并验证浏览器兼容性。
 
-HTML v2 不生成规范文本流。页面只显示固定快照状态并隐藏评论控件，`/document.html?id=<uuid>` 直接返回没有 `allow-same-origin`、仅允许脚本执行的原生 sandbox 页面。预览响应头由 CSP 禁止网络、表单、外部 frame、object 和 base 等能力。Threadshare Viewer 不把共享 HTML 传给 `innerHTML`。
+HTML v2 不生成规范文本流，也不通过 `/document.html?id=<uuid>` 或 iframe 呈现。上传后返回独立的 `/html/<uuid>-<hash>/<filename>` 地址，直接返回没有 `allow-same-origin`、含 `frame-ancestors 'none'`、仅允许脚本执行的原生 sandbox HTML 页面，并附带 Agent `Link` alternate 响应头。预览响应头由 CSP 禁止网络、表单、外部 frame、object 和 base 等能力。Threadshare Viewer 不把共享 HTML 传给 `innerHTML` 或 iframe。
 
 ## 8. 评论读取与 Agent 导出
 

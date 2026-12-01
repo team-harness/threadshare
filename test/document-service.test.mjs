@@ -80,9 +80,27 @@ test("HTML documents publish as v2 snapshots and reject anchored comments", asyn
     );
   const declaration = {
     title: "Preview",
-    html: { sha256: await sha256(html), bytes: Buffer.byteLength(html) },
+    html: {
+      sha256: await sha256(html),
+      bytes: Buffer.byteLength(html),
+      filename: "share.html",
+    },
     assets: [],
   };
+  assert.equal(
+    (
+      await request("/uploads", "POST", {
+        title: "Invalid filename",
+        html: {
+          sha256: await sha256(html),
+          bytes: Buffer.byteLength(html),
+          filename: "../escape.html",
+        },
+        assets: [],
+      })
+    ).status,
+    400,
+  );
   const upload = await (await request("/uploads", "POST", declaration)).json();
   const put = await service(
     new Request(
@@ -98,18 +116,54 @@ test("HTML documents publish as v2 snapshots and reject anchored comments", asyn
     ),
   );
   assert.equal(put.status, 204);
-  assert.equal(
-    (
-      await request(`/${upload.id}/publish`, "POST", undefined, upload.uploadToken)
-    ).status,
-    201,
+  const publishResponse = await request(
+    `/${upload.id}/publish`,
+    "POST",
+    undefined,
+    upload.uploadToken,
   );
+  assert.equal(publishResponse.status, 201);
+  const published = await publishResponse.json();
+  const htmlPath = `/html/${upload.id}-${published.revision.slice(0, 8)}/share.html`;
+  assert.equal(published.filename, "share.html");
+  assert.equal(published.path, htmlPath);
   const doc = await (await request(`/${upload.id}`)).json();
   assert.equal(doc.format, "threadshare-document@v2");
+  assert.equal(doc.filename, "share.html");
   assert.equal(doc.renderer, "html-document-renderer@1");
   assert.equal(doc.textVersion, null);
   assert.deepEqual(doc.assets, []);
   assert.equal(doc.html, html);
+  const native = await service(new Request(`https://test.local${htmlPath}`));
+  assert.equal(native.status, 200);
+  assert.match(native.headers.get("content-type") ?? "", /^text\/html\b/);
+  assert.match(
+    native.headers.get("content-security-policy") ?? "",
+    /frame-ancestors 'none'/,
+  );
+  assert.equal(
+    native.headers.get("link"),
+    `<${htmlPath}?format=agent>; rel="alternate"; type="text/markdown"`,
+  );
+  assert.equal(await native.text(), html);
+  assert.equal(
+    (
+      await service(
+        new Request(`https://test.local/html/${upload.id}-deadbeef/share.html`),
+      )
+    ).status,
+    404,
+  );
+  assert.equal(
+    (
+      await service(
+        new Request(
+          `https://test.local/html/${upload.id}-${published.revision.slice(0, 8)}/wrong.html`,
+        ),
+      )
+    ).status,
+    404,
+  );
   const preview = await service(
     new Request(`https://test.local/api/v1/documents/${upload.id}/html`),
   );
@@ -119,7 +173,12 @@ test("HTML documents publish as v2 snapshots and reject anchored comments", asyn
     preview.headers.get("content-security-policy") ?? "",
     /sandbox allow-scripts/,
   );
+  assert.match(
+    preview.headers.get("content-security-policy") ?? "",
+    /frame-ancestors 'none'/,
+  );
   assert.equal(await preview.text(), html);
+  assert.equal((await request(`/${upload.id}/comments?limit=bad`)).status, 400);
   const comments = await (await request(`/${upload.id}/comments?limit=1`)).json();
   assert.deepEqual(comments.comments, []);
   assert.equal(
@@ -139,12 +198,13 @@ test("HTML documents publish as v2 snapshots and reject anchored comments", asyn
   );
 });
 
-test("HTML snapshots accept the 32 MiB boundary and reject the next byte", () => {
+test("HTML snapshots accept the 32 MiB boundary and reject the next byte", async () => {
   const atLimit = "x".repeat(32 * 1024 * 1024);
   const base = {
     format: "threadshare-document@v2",
     id: "00000000-0000-4000-8000-000000000000",
     title: "Boundary",
+    filename: "share.html",
     revision: "a".repeat(64),
     createdAt: "2026-01-01T00:00:00.000Z",
     expiresAt: null,
@@ -157,6 +217,68 @@ test("HTML snapshots accept the 32 MiB boundary and reject the next byte", () =>
   assert.throws(
     () => validatePublicDocument({ ...base, html: `${atLimit}x` }),
     /HTML exceeds 32 MiB/,
+  );
+  const ajv = new Ajv({ strict: true });
+  addFormats(ajv);
+  const validateV2 = ajv.compile(
+    JSON.parse(
+      await readFile(
+        new URL("../schema/threadshare-document.v2.schema.json", import.meta.url),
+      ),
+    ),
+  );
+  assert.equal(
+    validateV2({ ...base, html: "x".repeat(5 * 1024 * 1024) }),
+    true,
+    JSON.stringify(validateV2.errors),
+  );
+});
+test("HTML review collection rejects unexpected comments on v2 snapshots", async () => {
+  const id = "00000000-0000-4000-8000-000000000000";
+  const revision = "a".repeat(64);
+  const fetchImpl = async (url) => {
+    if (url.endsWith(`/api/v1/documents/${id}`)) {
+      return new Response(
+        JSON.stringify({
+          format: "threadshare-document@v2",
+          id,
+          title: "Preview",
+          filename: "share.html",
+          revision,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          expiresAt: null,
+          revocable: false,
+          renderer: "html-document-renderer@1",
+          textVersion: null,
+          assets: [],
+          html: "<h1>Hi</h1>",
+        }),
+        { headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        format: "threadshare-document-comments@v1",
+        revision,
+        comments: [{ commentId: "spoofed" }],
+        nextCursor: null,
+        hasMore: false,
+      }),
+      { headers: { "content-type": "application/json" } },
+    );
+  };
+  await assert.rejects(
+    collectDocumentReviews(
+      {
+        id,
+        base: "https://test.local",
+        url: `https://test.local/html/${id}-${revision.slice(0, 8)}/share.html`,
+        expectedHash: revision.slice(0, 8),
+        expectedFilename: "share.html",
+      },
+      { fetchImpl },
+    ),
+    /Invalid review response/,
   );
 });
 test("HTML publication verifies the declared digest for UTF-8 documents with a BOM", async () => {
