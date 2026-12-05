@@ -446,6 +446,21 @@ test("allows HTML upload gateway bodies up to 32 MiB and rejects the next byte",
     body: "x".repeat(4 * 1024 * 1024 + 1),
   });
   assert.equal(nonHtmlOverLimit.statusCode, 413);
+
+  const siteBlobPath = `/api/v1/sites/${crypto.randomUUID()}/uploads/blobs/${"a".repeat(64)}`;
+  const siteAtLimit = await handler({
+    rawPath: siteBlobPath,
+    httpMethod: "PUT",
+    body: "x".repeat(32 * 1024 * 1024),
+  });
+  assert.equal(siteAtLimit.statusCode, 404);
+
+  const siteOverLimit = await handler({
+    rawPath: siteBlobPath,
+    httpMethod: "PUT",
+    body: "x".repeat(32 * 1024 * 1024 + 1),
+  });
+  assert.equal(siteOverLimit.statusCode, 413);
 });
 
 test("logs storage failures while returning a stable JSON error", async () => {

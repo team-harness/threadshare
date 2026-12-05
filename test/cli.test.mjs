@@ -107,6 +107,7 @@ async function createCliSession(raw = codexCliJsonl(13), name = "session.jsonl")
 test("renders a self-describing root and command help contract", () => {
   const expectedOptions = {
     document: ["asset-root", "cursor", "dry-run", "expires", "format", "json", "limit", "revoke", "token", "url"],
+    site: ["dry-run", "entry", "expires", "format", "json", "page", "revoke", "token", "url"],
     sessions: ["format", "limit", "offset"],
     analyze: ["format"],
     insights: [
@@ -493,7 +494,7 @@ test("returns deterministic help diagnostics that tell agents how to recover", (
     {
       args: ["bogus", "--help"],
       code: "TS_USAGE_UNKNOWN_COMMAND",
-      next: /Choose one of: document, sessions, analyze, insights, memory, messages, export, publish, share, read, revoke, validate/,
+      next: /Choose one of: document, site, sessions, analyze, insights, memory, messages, export, publish, share, read, revoke, validate/,
     },
     {
       args: ["help", "bogus"],

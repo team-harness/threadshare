@@ -22,6 +22,7 @@ import {
   selectAgentTranscript,
 } from "./src/agent-transcript.mjs";
 import { createDocumentService, sweepDocuments } from './src/document-service.mjs';
+import { createSiteService } from './src/site-service.mjs';
 import { documentR2Store } from './src/document-r2-store.mjs';
 import { documentAgentResponse } from './src/document-read.mjs';
 import { FLOWCHART_FRAME_CSP, FLOWCHART_FRAME_HTML } from './document-viewer/frame-html.mjs';
@@ -188,6 +189,19 @@ export function createWorker({ now = Date.now }: WorkerOptions = {}) {
     },
     async fetch(request, env): Promise<Response> {
       const url = new URL(request.url);
+      if (url.pathname.startsWith('/api/v1/sites') || url.pathname.startsWith('/site/')) {
+        const siteService = createSiteService(documentR2Store(env.THREADSHARE_BUCKET), { now });
+        if (url.pathname.startsWith('/api/')) return (await siteService(request)) ?? jsonResponse(404, { error: 'Not found' });
+        return (await siteService(request)) ?? new Response(request.method === 'HEAD' ? null : 'Site was not found', {
+          status: 404,
+          headers: {
+            'cache-control': 'no-store',
+            'content-type': 'text/plain; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'no-referrer',
+          },
+        });
+      }
       if (url.pathname.startsWith('/api/v1/documents') || ['/document.html', '/document'].includes(url.pathname) || url.pathname.startsWith('/html/')) {
         const service = createDocumentService(documentR2Store(env.THREADSHARE_BUCKET), { now });
         if (url.pathname.startsWith('/api/')) return (await service(request)) ?? jsonResponse(404, { error: 'Not found' });

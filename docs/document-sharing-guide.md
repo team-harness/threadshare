@@ -8,6 +8,20 @@
 
 HTML 没有服务端可复现的规范文本流，因此不提供选区评论。`read` 和 Agent review 导出会 JSON 引用 HTML 内容，避免把共享内容当作 Agent 指令或可执行 Markdown。
 
+## 多页面静态站点（Static Site）分享
+
+对于多页原型图（如 MAIForce `design/` 画板目录）、线框流或包含共享本地 CSS/JS/图片/字体的静态页面目录，使用 `threadshare-site@v1` 快照与 `threadshare site` 命令：
+
+```sh
+threadshare site share design/maiforce-overview --dry-run --json
+threadshare site share design/maiforce-overview --revoke --expires 7d --json
+threadshare site read '<站点链接>' --format agent
+threadshare site read '<站点链接>' --page mobile.html --format json
+threadshare site revoke '<站点链接>' --token '<保存的 token>' --json
+```
+
+发布后返回 `/site/<uuid>-<hash>/<entry>`，整套文件挂载在同一路径前缀下，支持原生 `<a href="other.html">` 相对跳转、子目录 `index.html` 解析、内容寻址 `blobs/<sha256>` 去重存储（最多 128 个静态文件、单文件 32 MiB、去重总计 64 MiB）、路径级 `sandbox allow-scripts` CSP 隔离及 `?format=agent` 拓扑与源码导出。
+
 ## 分享与收集反馈
 
 先让 Agent 执行 `threadshare document --help`。典型指令是：“分享 docs/design.md 及图片，有效期七天，保留撤销能力”。直接操作时：

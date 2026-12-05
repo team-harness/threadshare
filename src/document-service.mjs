@@ -25,7 +25,7 @@ const headers = {
   "referrer-policy": "no-referrer",
 };
 const HTML_DOCUMENT_CSP =
-  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'";
+  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'";
 const reply = (status, value) =>
   new Response(value === undefined ? null : JSON.stringify(value), {
     status,
@@ -237,7 +237,7 @@ export function createDocumentService(
   async function draft(id, request) {
     if (await store.get(keyFor(id, "revoked.json"))) return missing();
     const upload = await readJson(keyFor(id, "upload.json"));
-    if (!upload || !(await authorize(request, upload.uploadTokenSha256)))
+    if (!upload || upload.kind === "site" || !(await authorize(request, upload.uploadTokenSha256)))
       return missing();
     check(
       now() < Date.parse(upload.uploadExpiresAt),
@@ -543,7 +543,7 @@ export function createDocumentService(
       }
       if (request.method === "DELETE" && tail === "") {
         const upload = await readJson(keyFor(id, "upload.json"));
-        if (!upload || !(await authorize(request, upload.revokeTokenSha256)))
+        if (!upload || upload.kind === "site" || !(await authorize(request, upload.revokeTokenSha256)))
           return missing();
         await store.create(
           keyFor(id, "revoked.json"),
@@ -723,7 +723,9 @@ export async function sweepDocuments(
     const prefix = keyFor(id, "");
     const upload = decode(await store.get(key));
     if (!upload) return;
-    const doc = decode(await store.get(`${prefix}document.json`));
+    const doc =
+      decode(await store.get(`${prefix}document.json`)) ??
+      decode(await store.get(`${prefix}site.json`));
     const expired = doc
       ? doc.expiresAt && Date.parse(doc.expiresAt) <= now()
       : Date.parse(upload.uploadExpiresAt) <= now();

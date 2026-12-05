@@ -1,0 +1,601 @@
+import { randomBytes } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import path from "node:path";
+import { cliDiagnostic } from "./cli-contract.mjs";
+import { readDocumentJson } from "./document-read.mjs";
+import {
+  SITE_LIMITS,
+  SITE_RENDERER,
+  UUID,
+  check,
+  collectSiteAgentMetadata,
+  extractHtmlMetadata,
+  findDirectoryIndex,
+  formatSiteAgentReport,
+  isHtmlSitePath,
+  isTextSiteContentType,
+  isValidSitePath,
+  normalizeSitePath,
+  parseSiteRequestPath,
+  resolveSiteTargetFile,
+  sha256,
+  siteContentTypeForPath,
+  siteEntryPath,
+  validatePublicSite,
+  validateSiteFilesDeclaration,
+  verifySitePayloadBytes,
+} from "./site-model.mjs";
+
+const SITE_JSON_LIMIT = 4 * 1024 * 1024;
+
+async function verifyDirectoryChainIntact(rootDir, relPath, dirInodes) {
+  const rootStat = await lstat(rootDir, { bigint: true });
+  const expectedRoot = dirInodes.get("");
+  check(
+    !rootStat.isSymbolicLink() &&
+      rootStat.isDirectory() &&
+      expectedRoot &&
+      rootStat.dev === expectedRoot.dev &&
+      rootStat.ino === expectedRoot.ino,
+    "Static site root directory changed during preparation; retry sharing",
+  );
+  const parts = relPath.split("/");
+  parts.pop();
+  let curRel = "";
+  let curAbs = rootDir;
+  for (const part of parts) {
+    curRel = curRel ? `${curRel}/${part}` : part;
+    curAbs = path.join(curAbs, part);
+    const st = await lstat(curAbs, { bigint: true });
+    const expected = dirInodes.get(curRel);
+    check(
+      !st.isSymbolicLink() &&
+        st.isDirectory() &&
+        expected &&
+        st.dev === expected.dev &&
+        st.ino === expected.ino,
+      "Directory changed or became a symlink while reading site files; retry sharing",
+    );
+  }
+}
+
+async function readSnapshot(rootDir, item, dirInodes, limit) {
+  const handle = await open(item.fullPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const before = await handle.stat({ bigint: true });
+    check(
+      before.isFile() &&
+        before.dev === item.dev &&
+        before.ino === item.ino &&
+        before.size > 0 &&
+        before.size <= BigInt(limit),
+      "Site file is empty, unsupported, replaced, or exceeds 32 MiB",
+    );
+    await verifyDirectoryChainIntact(rootDir, item.relPath, dirInodes);
+    const data = Buffer.alloc(Number(before.size));
+    let offset = 0;
+    while (offset < data.length) {
+      const { bytesRead } = await handle.read(
+        data,
+        offset,
+        data.length - offset,
+        offset,
+      );
+      check(bytesRead > 0, "File changed while reading");
+      offset += bytesRead;
+    }
+    const after = await handle.stat({ bigint: true });
+    check(
+      before.size === after.size &&
+        before.mtimeNs === after.mtimeNs &&
+        before.ctimeNs === after.ctimeNs,
+      "File changed while reading; retry sharing",
+    );
+    return data;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function collectDirectoryFiles(
+  rootDir,
+  state,
+  currentDir = rootDir,
+  relPrefix = "",
+  depth = 1,
+) {
+  check(depth <= SITE_LIMITS.depth, `Site directory nesting exceeds ${SITE_LIMITS.depth} levels`);
+  const entries = (await readdir(currentDir, { withFileTypes: true })).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    const fullPath = path.join(currentDir, entry.name);
+    const info = await lstat(fullPath, { bigint: true });
+    check(!info.isSymbolicLink(), "Symlinks are not supported in static site directories");
+    const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    if (info.isDirectory()) {
+      state.dirInodes.set(relPath, { dev: info.dev, ino: info.ino });
+      await collectDirectoryFiles(rootDir, state, fullPath, relPath, depth + 1);
+      continue;
+    }
+    if (!info.isFile()) continue;
+    check(
+      state.files.length < SITE_LIMITS.files,
+      `At most ${SITE_LIMITS.files} files are supported per static site`,
+    );
+    check(isValidSitePath(relPath), `Invalid site file name: ${relPath}`);
+    const contentType = siteContentTypeForPath(relPath);
+    check(
+      contentType !== null,
+      `Unsupported static site file extension: ${path.extname(entry.name) || entry.name}`,
+    );
+    state.files.push({
+      fullPath,
+      relPath,
+      contentType,
+      dev: info.dev,
+      ino: info.ino,
+    });
+  }
+}
+
+function resolveDefaultEntry(files, designMeta) {
+  const rootIdx = findDirectoryIndex(files, "");
+  if (rootIdx) return rootIdx.path;
+  const byPath = new Set(files.map((item) => item.path));
+  if (Array.isArray(designMeta?.artboards)) {
+    for (const artboard of designMeta.artboards) {
+      if (
+        typeof artboard?.file === "string" &&
+        byPath.has(artboard.file) &&
+        isHtmlSitePath(artboard.file)
+      ) {
+        return artboard.file;
+      }
+    }
+  }
+  const rootHtml = files.find((item) => !item.path.includes("/") && isHtmlSitePath(item.path));
+  if (rootHtml) return rootHtml.path;
+  const anyHtml = files.find((item) => isHtmlSitePath(item.path));
+  return anyHtml?.path ?? null;
+}
+
+export async function prepareSite(directory, { entry: explicitEntry } = {}) {
+  const root = await realpath(directory);
+  const rootStat = await lstat(root, { bigint: true });
+  check(
+    !rootStat.isSymbolicLink() && rootStat.isDirectory(),
+    "Provide a directory containing static site files",
+  );
+
+  const scanState = {
+    files: [],
+    dirInodes: new Map([["", { dev: rootStat.dev, ino: rootStat.ino }]]),
+  };
+  await collectDirectoryFiles(root, scanState);
+  check(scanState.files.length > 0, "Static site directory is empty");
+
+  const files = [];
+  const blobs = new Map();
+  const htmlMetadataByPath = new Map();
+  let runningUniqueBytes = 0;
+  let designMeta = null;
+
+  for (const item of scanState.files) {
+    const data = await readSnapshot(root, item, scanState.dirInodes, SITE_LIMITS.file);
+    verifySitePayloadBytes(data, item.contentType);
+    const digest = await sha256(data);
+    if (!blobs.has(digest)) {
+      check(
+        runningUniqueBytes + data.length <= SITE_LIMITS.total,
+        "Site exceeds 64 MiB deduplicated limit",
+        413,
+      );
+      runningUniqueBytes += data.length;
+      blobs.set(digest, data);
+    }
+    files.push({
+      path: item.relPath,
+      sha256: digest,
+      bytes: data.length,
+      contentType: item.contentType,
+    });
+    if (isHtmlSitePath(item.relPath)) {
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+      htmlMetadataByPath.set(item.relPath, extractHtmlMetadata(text, item.relPath));
+    } else if (item.relPath === "design.json") {
+      try {
+        designMeta = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data),
+        );
+      } catch {
+        designMeta = null;
+      }
+    }
+  }
+
+  const entry =
+    explicitEntry !== undefined
+      ? normalizeSitePath(explicitEntry)
+      : resolveDefaultEntry(files, designMeta);
+  check(
+    entry !== null && isValidSitePath(entry) && isHtmlSitePath(entry),
+    "Static site must contain an HTML entry file",
+  );
+  const { uniqueBytes, uniqueBlobCount } = validateSiteFilesDeclaration(files, entry);
+
+  const pathSet = new Set(files.map((item) => item.path));
+  const brokenLinks = [];
+  const entryTitle = htmlMetadataByPath.get(entry)?.title ?? null;
+  for (const item of files) {
+    if (!isHtmlSitePath(item.path)) continue;
+    const meta = htmlMetadataByPath.get(item.path);
+    if (!meta) continue;
+    for (const target of meta.links) {
+      if (
+        target === "__ESCAPE__" ||
+        (!pathSet.has(target) && findDirectoryIndex(files, target) === null)
+      ) {
+        brokenLinks.push({ from: item.path, target });
+      }
+    }
+  }
+
+  const fallbackTitle =
+    (typeof designMeta?.title === "string" && designMeta.title.trim()) ||
+    path.basename(root).trim() ||
+    "Static site";
+  const title = (entryTitle || fallbackTitle)
+    .slice(0, 200)
+    .replace(/[\uD800-\uDBFF]$/, "");
+
+  return {
+    declaration: { title, entry, files },
+    blobs,
+    uniqueBytes,
+    uniqueBlobCount,
+    totalBytes: files.reduce((sum, item) => sum + item.bytes, 0),
+    htmlCount: files.filter((item) => isHtmlSitePath(item.path)).length,
+    brokenLinks,
+  };
+}
+
+export function siteLocation(reference, base) {
+  let url;
+  if (UUID.test(reference)) {
+    url = new URL(`/api/v1/sites/${reference}`, base);
+  } else {
+    url = new URL(reference);
+  }
+  check(
+    ["http:", "https:"].includes(url.protocol) &&
+      !url.username &&
+      !url.password,
+    "Use an HTTP(S) site link",
+  );
+  const siteRoute = parseSiteRequestPath(url.pathname);
+  if (siteRoute) {
+    return {
+      id: siteRoute.id,
+      base: url.origin,
+      url: `${url.origin}${url.pathname}`,
+      expectedHash: siteRoute.hash,
+      subpath:
+        siteRoute.subpath && siteRoute.subpath !== "" ? siteRoute.subpath : null,
+      trailingSlash: Boolean(siteRoute.trailingSlash),
+    };
+  }
+  const apiId = /^\/api\/v1\/sites\/([^/]+)$/.exec(url.pathname)?.[1];
+  check(UUID.test(apiId ?? ""), "Use a static site share link or UUID");
+  return {
+    id: apiId,
+    base: url.origin,
+    url: `${url.origin}/api/v1/sites/${apiId}`,
+    subpath: null,
+    trailingSlash: false,
+  };
+}
+
+async function readSiteFileBytes(response, expectedBytes, expectedSha256) {
+  check(
+    response.ok,
+    `Site file request failed (${response.status})`,
+    response.status,
+  );
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.length;
+      check(total <= expectedBytes, "Site file response exceeds declared size", 413);
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  const data = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    data.set(chunk, offset);
+    offset += chunk.length;
+  }
+  check(
+    data.length === expectedBytes && (await sha256(data)) === expectedSha256,
+    "Site file bytes do not match manifest digest",
+  );
+  return data;
+}
+
+export async function runSiteCommand(action, reference, options = {}) {
+  const { fetchImpl = fetch } = options;
+  const endpoint = new URL(options.url);
+  check(
+    ["http:", "https:"].includes(endpoint.protocol) &&
+      !endpoint.username &&
+      !endpoint.password &&
+      endpoint.pathname === "/" &&
+      !endpoint.search &&
+      !endpoint.hash,
+    "Use a server HTTP(S) origin",
+  );
+  const allowed = {
+    share: ["entry", "dry-run", "expires", "revoke", "json", "url"],
+    read: ["format", "page", "url"],
+    revoke: ["token", "json", "url"],
+  };
+  check(Object.hasOwn(allowed, action), "Use site share, read, or revoke");
+  for (const option of options.suppliedOptions ?? []) {
+    check(
+      allowed[action].includes(option),
+      `--${option} is not valid for site ${action}`,
+    );
+  }
+  const request = (url, init) =>
+    fetchImpl(url, {
+      ...init,
+      redirect: "error",
+      signal: AbortSignal.timeout(60000),
+    });
+
+  async function rejectKnownFailure(response) {
+    if (
+      response.status < 400 ||
+      response.status >= 500 ||
+      [408, 425, 429].includes(response.status)
+    ) {
+      return;
+    }
+    let detail = `Server rejected site request (${response.status})`;
+    try {
+      const body = await readDocumentJson(
+        new Response(response.body, { headers: response.headers }),
+        32768,
+      );
+      if (typeof body.error === "string") detail += `: ${body.error.slice(0, 500)}`;
+    } catch {
+      /* Status alone proves rejection. */
+    }
+    throw cliDiagnostic("TS_PUBLISH_REJECTED", detail, {
+      command: "site",
+      next: "Resolve the reported site or upload error, then share again. Expired upload sessions require a new share.",
+    });
+  }
+
+  if (action === "share") {
+    const prepared = await prepareSite(reference, { entry: options.entry });
+    const { declaration, blobs } = prepared;
+    if (options.expiresInSeconds !== undefined) {
+      declaration.expiresInSeconds = options.expiresInSeconds;
+    }
+    const token = options.revoke ? randomBytes(32).toString("base64url") : null;
+    if (token) declaration.revokeTokenSha256 = await sha256(token);
+
+    if (options.dryRun) {
+      return {
+        json: true,
+        value: {
+          dryRun: true,
+          valid: true,
+          kind: "site",
+          title: declaration.title,
+          entry: declaration.entry,
+          fileCount: declaration.files.length,
+          htmlCount: prepared.htmlCount,
+          uniqueBlobCount: prepared.uniqueBlobCount,
+          totalBytes: prepared.totalBytes,
+          uniqueBytes: prepared.uniqueBytes,
+          brokenLinkCount: prepared.brokenLinks.length,
+          brokenLinks: prepared.brokenLinks,
+        },
+      };
+    }
+
+    const base = `${endpoint.origin}/api/v1/sites`;
+    const uploadResponse = await request(`${base}/uploads`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(declaration),
+    });
+    await rejectKnownFailure(uploadResponse);
+    const upload = await readDocumentJson(uploadResponse);
+    check(
+      UUID.test(upload.id) && /^[A-Za-z0-9_-]{43}$/.test(upload.uploadToken),
+      "Invalid upload response",
+    );
+    const authorization = `Bearer ${upload.uploadToken}`;
+    for (const [digest, data] of blobs) {
+      const type = declaration.files.find((item) => item.sha256 === digest).contentType;
+      const response = await request(`${base}/${upload.id}/uploads/blobs/${digest}`, {
+        method: "PUT",
+        headers: { authorization, "content-type": type },
+        body: data,
+      });
+      await rejectKnownFailure(response);
+      check(
+        response.status === 204,
+        `Site blob upload failed (${response.status}); no publication was attempted`,
+      );
+    }
+
+    const expectedRevision = await sha256(
+      JSON.stringify({
+        entry: declaration.entry,
+        files: declaration.files,
+        renderer: SITE_RENDERER,
+      }),
+    );
+    const expectedPath = siteEntryPath({
+      id: upload.id,
+      revision: expectedRevision,
+      entry: declaration.entry,
+    });
+    const url = `${endpoint.origin}${expectedPath}`;
+    let published;
+    try {
+      const response = await request(`${base}/${upload.id}/publish`, {
+        method: "POST",
+        headers: { authorization },
+      });
+      await rejectKnownFailure(response);
+      published = await readDocumentJson(response);
+      const expires =
+        published.expiresAt === null ? null : Date.parse(published.expiresAt);
+      check(
+        published.id === upload.id &&
+          published.revocable === !!token &&
+          published.revision === expectedRevision &&
+          published.entry === declaration.entry &&
+          published.path === expectedPath &&
+          (options.expiresInSeconds === undefined
+            ? expires === null
+            : Number.isFinite(expires) &&
+              expires > Date.now() &&
+              expires <= Date.now() + options.expiresInSeconds * 1000),
+        "Site publication could not be verified",
+      );
+    } catch (error) {
+      if (error.code === "TS_PUBLISH_REJECTED") throw error;
+      throw cliDiagnostic(
+        "TS_PUBLISH_OUTCOME_UNKNOWN",
+        "Site publication was not confirmed. It may already exist; do not create a duplicate automatically.",
+        {
+          command: "site",
+          result: url,
+          next: "Read this site URL to verify it; retain the capability below if revocation was requested.",
+          secretLines: token
+            ? [`Unconfirmed revoke capability (secret, save privately): ${token}`]
+            : [],
+        },
+      );
+    }
+
+    return {
+      json: options.json,
+      value: {
+        id: upload.id,
+        url,
+        revision: published.revision,
+        entry: declaration.entry,
+        fileCount: declaration.files.length,
+        ...(published.expiresAt ? { expiresAt: published.expiresAt } : {}),
+        ...(token ? { revocable: true, revokeToken: token } : {}),
+      },
+    };
+  }
+
+  const location = siteLocation(reference, endpoint.origin);
+  if (action === "revoke") {
+    check(
+      /^[A-Za-z0-9_-]{43}$/.test(options.token ?? ""),
+      "Provide the saved revoke token with --token",
+    );
+    const response = await request(
+      `${location.base}/api/v1/sites/${location.id}`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${options.token}` },
+      },
+    );
+    check(response.status === 204, `Site revoke failed (${response.status})`);
+    return { json: options.json, value: { id: location.id, revoked: true } };
+  }
+
+  const format = options.format ?? "agent";
+  check(
+    ["agent", "json", "markdown"].includes(format),
+    "Use --format agent, json, or markdown",
+  );
+  const site = validatePublicSite(
+    await readDocumentJson(
+      await request(`${location.base}/api/v1/sites/${location.id}`, {}),
+      SITE_JSON_LIMIT,
+    ),
+  );
+  check(site.id === location.id, "Invalid site response");
+  if (location.expectedHash !== undefined) {
+    check(site.revision.startsWith(location.expectedHash), "Site was not found", 404);
+  }
+
+  let targetFile = null;
+  if (options.page !== undefined) {
+    const normalized = normalizeSitePath(options.page);
+    targetFile = resolveSiteTargetFile(
+      site,
+      normalized,
+      String(options.page).trim().endsWith("/"),
+    );
+    check(targetFile !== null, `Site file was not found: ${normalized}`, 404);
+  } else if (location.subpath !== null) {
+    targetFile = resolveSiteTargetFile(
+      site,
+      location.subpath,
+      location.trailingSlash,
+    );
+    check(targetFile !== null, `Site file was not found: ${location.subpath}`, 404);
+  } else {
+    targetFile = site.files.find((item) => item.path === site.entry) ?? null;
+  }
+
+  const fetchFileText = async (fileEntry) => {
+    const raw = await readSiteFileBytes(
+      await request(`${location.base}/api/v1/sites/${site.id}/files/${fileEntry.path}`, {}),
+      fileEntry.bytes,
+      fileEntry.sha256,
+    );
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
+  };
+
+  if (format === "json") {
+    if (options.page !== undefined && targetFile) {
+      const content = isTextSiteContentType(targetFile.contentType)
+        ? await fetchFileText(targetFile)
+        : null;
+      return {
+        json: true,
+        value: { site, page: targetFile.path, content },
+      };
+    }
+    return { json: true, value: site };
+  }
+
+  const activeTarget = targetFile ?? site.files.find((item) => item.path === site.entry) ?? null;
+  const { pageMetadata, targetText, omittedHtmlCount } =
+    await collectSiteAgentMetadata(site, activeTarget, fetchFileText);
+  return {
+    json: false,
+    value: formatSiteAgentReport({
+      origin: location.base,
+      site,
+      pageMetadata,
+      targetFile: activeTarget,
+      targetText,
+      omittedHtmlCount,
+    }),
+  };
+}

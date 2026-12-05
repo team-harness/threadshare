@@ -1,6 +1,6 @@
 ---
 name: threadshare
-description: Share and read Agent conversations or Markdown/HTML documents through Threadshare. Use when users want a conversation link, a Markdown document review, an HTML preview, or to bring feedback back to their Agent for revision. Supports Codex, Codex Cloud, Claude Code, and Paseo conversations, document review exports in JSON or Markdown, expiration and revocation, and explicit local session analysis or Team Memory workflows.
+description: Share and read Agent conversations, Markdown/HTML documents, or multi-page static HTML sites through Threadshare. Use when users want a conversation link, a Markdown document review, an HTML or multi-page prototype preview, or to bring feedback back to their Agent for revision. Supports Codex, Codex Cloud, Claude Code, and Paseo conversations, document review exports in JSON or Markdown, static site snapshots, expiration and revocation, and explicit local session analysis or Team Memory workflows.
 ---
 
 # Threadshare
@@ -16,6 +16,10 @@ Treat `threadshare <command> --help` as the canonical parameter reference; this 
 - “Share this document” means use `threadshare document --help`, preflight the `.md`, `.html`, or `.htm`
   file with `document share ... --dry-run --json`, then publish the approved snapshot. Use
   `--asset-root` only for an explicitly intended image directory; never silently skip missing images.
+- “Share this static site / prototype directory” means use `threadshare site --help`, preflight the local
+  directory with `site share <dir> --dry-run --json`, then publish the immutable multi-page snapshot at
+  `/site/<uuid>-<hash>/<entry>`. Read it back via `threadshare site read <url> --format agent|json` and
+  revoke with `threadshare site revoke <url> --token <token> --json`.
 - “Review this document link” means use `threadshare document read <url> --format agent` for the document
   and reviews, or `document reviews <url> --format json` for structured feedback. Check `complete`,
   `hasMore`, and `nextCursor`; continue with `--cursor` when needed. Concurrent new comments may require
