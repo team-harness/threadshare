@@ -65,22 +65,140 @@ function escapeHtmlText(value) {
     .replace(/>/g, "&gt;");
 }
 
-function findTagOpenOutsideComments(html, lowerTag, startIndex = 0) {
-  const re = new RegExp(`^<${lowerTag}(?:\\s[^>]*)?>`, "i");
-  for (let i = startIndex; i < html.length; ) {
+function safeJsString(value) {
+  return JSON.stringify(String(value))
+    .replace(/</g, "\\u003c")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+const VIEWER_RAW_TEXT_TAGS = new Set([
+  "script",
+  "style",
+  "textarea",
+  "xmp",
+  "noembed",
+  "noframes",
+  "title",
+]);
+
+function scanHtmlInjectionPoints(html, startIndex = 0) {
+  let headOpen = null;
+  let htmlOpen = null;
+  let lastBodyClose = -1;
+  const len = html.length;
+  let i = startIndex;
+
+  while (i < len) {
     const lt = html.indexOf("<", i);
-    if (lt === -1) return null;
+    if (lt === -1) break;
     if (html.startsWith("<!--", lt)) {
       const end = html.indexOf("-->", lt + 4);
-      if (end === -1) return null;
+      if (end === -1) break;
       i = end + 3;
       continue;
     }
-    const m = re.exec(html.slice(lt, lt + 1024));
-    if (m) return { index: lt, length: m[0].length };
-    i = lt + 1;
+    const next = html.charCodeAt(lt + 1);
+    if (next === 0x21 || next === 0x3f) {
+      const gt = html.indexOf(">", lt + 2);
+      if (gt === -1) break;
+      i = gt + 1;
+      continue;
+    }
+    const isClose = next === 0x2f;
+    let p = lt + (isClose ? 2 : 1);
+    const nameStart = p;
+    while (p < len) {
+      const c = html.charCodeAt(p);
+      if (
+        (c >= 0x41 && c <= 0x5a) ||
+        (c >= 0x61 && c <= 0x7a) ||
+        (c >= 0x30 && c <= 0x39) ||
+        c === 0x2d
+      ) {
+        p += 1;
+      } else {
+        break;
+      }
+    }
+    if (p === nameStart) {
+      i = lt + 1;
+      continue;
+    }
+    const tag = html.slice(nameStart, p).toLowerCase();
+    const afterName = html.charCodeAt(p);
+    const validBoundary =
+      p < len &&
+      (afterName === 0x3e ||
+        afterName === 0x2f ||
+        afterName === 0x20 ||
+        afterName === 0x09 ||
+        afterName === 0x0a ||
+        afterName === 0x0d ||
+        afterName === 0x0c);
+    if (!validBoundary) {
+      i = lt + 1;
+      continue;
+    }
+
+    let quote = 0;
+    let gt = -1;
+    for (let q = p; q < len; q++) {
+      const c = html.charCodeAt(q);
+      if (quote) {
+        if (c === quote) quote = 0;
+      } else if (c === 0x22 || c === 0x27) {
+        quote = c;
+      } else if (c === 0x3e) {
+        gt = q;
+        break;
+      }
+    }
+    if (gt === -1) break;
+    const tagEnd = gt + 1;
+
+    if (isClose) {
+      if (tag === "body") lastBodyClose = lt;
+      i = tagEnd;
+      continue;
+    }
+
+    if (tag === "head" && !headOpen) headOpen = { index: lt, length: tagEnd - lt };
+    else if (tag === "html" && !htmlOpen) htmlOpen = { index: lt, length: tagEnd - lt };
+
+    if (VIEWER_RAW_TEXT_TAGS.has(tag)) {
+      const closeTag = `</${tag}`;
+      let searchFrom = tagEnd;
+      let closedAt = -1;
+      while (searchFrom < len) {
+        const idx = html.indexOf("<", searchFrom);
+        if (idx === -1) break;
+        if (
+          html.slice(idx, idx + closeTag.length).toLowerCase() === closeTag
+        ) {
+          const ch = html.charCodeAt(idx + closeTag.length);
+          if (
+            ch === 0x3e ||
+            ch === 0x20 ||
+            ch === 0x09 ||
+            ch === 0x0a ||
+            ch === 0x0d ||
+            ch === 0x0c
+          ) {
+            const closeGt = html.indexOf(">", idx + closeTag.length);
+            closedAt = closeGt === -1 ? len : closeGt + 1;
+            break;
+          }
+        }
+        searchFrom = idx + 1;
+      }
+      i = closedAt === -1 ? len : closedAt;
+      continue;
+    }
+    i = tagEnd;
   }
-  return null;
+
+  return { headOpen, htmlOpen, lastBodyClose };
 }
 
 export function renderSiteViewerHtml(rawBytes, { origin, prefix, targetPath }) {
@@ -112,7 +230,7 @@ export function renderSiteViewerHtml(rawBytes, { origin, prefix, targetPath }) {
 
   const alternateLink = `<link id="threadshare-agent-alternate" rel="alternate" type="text/markdown" href="${escapeHtmlAttr(relativeAgentPath)}" />`;
 
-  const discoveryMarkup = `<aside id="threadshare-agent-discovery" aria-label="Threadshare Agent handoff" style="position:fixed;top:10px;right:10px;z-index:2147483647;font:12px/1.4 system-ui,-apple-system,sans-serif;background:rgba(17,20,19,0.92);color:#f3f5f4;border:1px solid rgba(255,255,255,0.18);border-radius:10px;padding:6px 10px;max-width:320px;box-shadow:0 4px 16px rgba(0,0,0,0.24)"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a id="threadshare-agent-link" href="${escapeHtmlAttr(relativeAgentPath)}" target="_blank" rel="noopener noreferrer" style="color:#8ab4f8;text-decoration:none;font-weight:600">Read with an Agent</a><details id="threadshare-agent-handoff" style="display:inline"><summary style="cursor:pointer;color:#e3e7e5">Prompt for Agent</summary><textarea id="threadshare-agent-prompt" aria-label="Prompt to copy into your Agent" rows="6" readonly style="display:block;width:280px;margin-top:6px;padding:6px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:#181c1b;color:#f3f5f4;font:11px/1.35 ui-monospace,monospace">${escapeHtmlText(handoffPrompt)}</textarea></details></div></aside><script>(function(){try{var mount=function(){var node=document.getElementById("threadshare-agent-discovery");if(!node)return;if(window.self!==window.top){node.remove();return;}if(!document.body||!Element.prototype.attachShadow)return;var linkEl=document.getElementById("threadshare-agent-link");var promptEl=document.getElementById("threadshare-agent-prompt");var agentHref=linkEl?linkEl.getAttribute("href"):"";var promptText=promptEl?promptEl.value:"";node.remove();var host=document.createElement("div");host.setAttribute("data-threadshare-agent-widget","");host.style.cssText="all:initial;position:fixed;top:10px;right:10px;z-index:2147483647;font-family:system-ui,-apple-system,sans-serif;";var root=host.attachShadow({mode:"closed"});var wrap=document.createElement("div");wrap.style.cssText="display:flex;flex-direction:column;gap:6px;background:rgba(17,20,19,0.92);color:#f3f5f4;border:1px solid rgba(255,255,255,0.18);border-radius:999px;padding:4px 10px;font:12px/1.3 system-ui,-apple-system,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.24);backdrop-filter:blur(8px);max-width:340px;";var row=document.createElement("div");row.style.cssText="display:flex;align-items:center;gap:8px;";var a=document.createElement("a");a.href=agentHref;a.target="_blank";a.rel="noopener noreferrer";a.textContent="Read with an Agent";a.style.cssText="color:#8ab4f8;text-decoration:none;font-weight:600;white-space:nowrap;";var btn=document.createElement("button");btn.type="button";btn.textContent="Copy prompt";btn.style.cssText="appearance:none;border:1px solid rgba(255,255,255,0.22);background:rgba(255,255,255,0.08);color:#f3f5f4;border-radius:999px;padding:2px 8px;font:11px/1.3 inherit;cursor:pointer;white-space:nowrap;";var close=document.createElement("button");close.type="button";close.textContent="\\u00d7";close.setAttribute("aria-label","Dismiss Agent bar");close.style.cssText="appearance:none;border:none;background:transparent;color:#9aa3a0;padding:0 2px;font:14px/1 inherit;cursor:pointer;";var box=document.createElement("textarea");box.readOnly=true;box.rows=5;box.value=promptText;box.setAttribute("aria-label","Prompt to copy into your Agent");box.hidden=true;box.style.cssText="width:280px;margin:4px 0 4px;padding:6px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:#181c1b;color:#f3f5f4;font:11px/1.35 ui-monospace,monospace;";close.onclick=function(){host.remove();};btn.onclick=function(){var done=function(){btn.textContent="Prompt copied";};var fallback=function(){wrap.style.borderRadius="12px";box.hidden=false;box.focus();box.select();try{if(document.execCommand&&document.execCommand("copy")){done();return;}}catch(e){}btn.textContent="Select & copy below";};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(promptText).then(done,fallback);}else{fallback();}};row.append(a,btn,close);wrap.append(row,box);root.appendChild(wrap);document.body.appendChild(host);};if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mount,{once:true});}else{mount();}}catch(e){}})();</script>`;
+  const discoveryMarkup = `<aside id="threadshare-agent-discovery" aria-label="Threadshare Agent handoff" style="position:fixed;top:10px;right:10px;z-index:2147483647;font:12px/1.4 system-ui,-apple-system,sans-serif;background:rgba(17,20,19,0.92);color:#f3f5f4;border:1px solid rgba(255,255,255,0.18);border-radius:10px;padding:6px 10px;max-width:320px;box-shadow:0 4px 16px rgba(0,0,0,0.24)"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><a id="threadshare-agent-link" href="${escapeHtmlAttr(relativeAgentPath)}" style="color:#8ab4f8;text-decoration:none;font-weight:600">Read with an Agent</a><details id="threadshare-agent-handoff" style="display:inline"><summary style="cursor:pointer;color:#e3e7e5">Prompt for Agent</summary><textarea id="threadshare-agent-prompt" aria-label="Prompt to copy into your Agent" rows="6" readonly style="display:block;width:280px;margin-top:6px;padding:6px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:#181c1b;color:#f3f5f4;font:11px/1.35 ui-monospace,monospace">${escapeHtmlText(handoffPrompt)}</textarea></details></div></aside><script>(function(){try{var agentHref=${safeJsString(relativeAgentPath)};var promptText=${safeJsString(handoffPrompt)};var mount=function(){var node=document.getElementById("threadshare-agent-discovery");if(!node)return;if(window.self!==window.top){node.remove();return;}if(!document.body||!Element.prototype.attachShadow)return;node.remove();var host=document.createElement("div");host.setAttribute("data-threadshare-agent-widget","");host.style.cssText="all:initial;position:fixed;top:10px;right:10px;z-index:2147483647;font-family:system-ui,-apple-system,sans-serif;";var root=host.attachShadow({mode:"closed"});var wrap=document.createElement("div");wrap.style.cssText="display:flex;flex-direction:column;gap:6px;background:rgba(17,20,19,0.92);color:#f3f5f4;border:1px solid rgba(255,255,255,0.18);border-radius:999px;padding:4px 10px;font:12px/1.3 system-ui,-apple-system,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.24);backdrop-filter:blur(8px);max-width:340px;";var row=document.createElement("div");row.style.cssText="display:flex;align-items:center;gap:8px;";var a=document.createElement("a");a.href=agentHref;a.textContent="Read with an Agent";a.style.cssText="color:#8ab4f8;text-decoration:none;font-weight:600;white-space:nowrap;";var btn=document.createElement("button");btn.type="button";btn.textContent="Copy prompt";btn.style.cssText="appearance:none;border:1px solid rgba(255,255,255,0.22);background:rgba(255,255,255,0.08);color:#f3f5f4;border-radius:999px;padding:2px 8px;font:11px/1.3 inherit;cursor:pointer;white-space:nowrap;";var close=document.createElement("button");close.type="button";close.textContent="\\u00d7";close.setAttribute("aria-label","Dismiss Agent bar");close.style.cssText="appearance:none;border:none;background:transparent;color:#9aa3a0;padding:0 2px;font:14px/1 inherit;cursor:pointer;";var box=document.createElement("textarea");box.readOnly=true;box.rows=5;box.value=promptText;box.setAttribute("aria-label","Prompt to copy into your Agent");box.hidden=true;box.style.cssText="width:280px;margin:4px 0 4px;padding:6px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:#181c1b;color:#f3f5f4;font:11px/1.35 ui-monospace,monospace;";close.onclick=function(){host.remove();};btn.onclick=function(){var done=function(){btn.textContent="Prompt copied";};var fallback=function(){wrap.style.borderRadius="12px";box.hidden=false;box.focus();box.select();try{if(document.execCommand&&document.execCommand("copy")){done();return;}}catch(e){}btn.textContent="Select & copy below";};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(promptText).then(done,fallback);}else{fallback();}};row.append(a,btn,close);wrap.append(row,box);root.appendChild(wrap);document.body.appendChild(host);};if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mount,{once:true});}else{mount();}}catch(e){}})();</script>`;
 
   let withHint;
   let afterHintIndex;
@@ -126,25 +244,33 @@ export function renderSiteViewerHtml(rawBytes, { origin, prefix, targetPath }) {
     afterHintIndex = agentHint.length + 1;
   }
 
+  const points = scanHtmlInjectionPoints(withHint, afterHintIndex);
   let withAlternate;
-  const headOpen = findTagOpenOutsideComments(withHint, "head", afterHintIndex);
-  if (headOpen) {
-    const insertAt = headOpen.index + headOpen.length;
-    withAlternate = `${withHint.slice(0, insertAt)}\n${alternateLink}${withHint.slice(insertAt)}`;
+  let altDelta = 0;
+  let altInsertAt = 0;
+  if (points.headOpen) {
+    altInsertAt = points.headOpen.index + points.headOpen.length;
+    const insertion = `\n${alternateLink}`;
+    withAlternate = `${withHint.slice(0, altInsertAt)}${insertion}${withHint.slice(altInsertAt)}`;
+    altDelta = insertion.length;
+  } else if (points.htmlOpen) {
+    altInsertAt = points.htmlOpen.index + points.htmlOpen.length;
+    const insertion = `\n<head>${alternateLink}</head>`;
+    withAlternate = `${withHint.slice(0, altInsertAt)}${insertion}${withHint.slice(altInsertAt)}`;
+    altDelta = insertion.length;
   } else {
-    const htmlOpen = findTagOpenOutsideComments(withHint, "html", afterHintIndex);
-    if (htmlOpen) {
-      const insertAt = htmlOpen.index + htmlOpen.length;
-      withAlternate = `${withHint.slice(0, insertAt)}\n<head>${alternateLink}</head>${withHint.slice(insertAt)}`;
-    } else {
-      withAlternate = `${withHint.slice(0, afterHintIndex)}${alternateLink}\n${withHint.slice(afterHintIndex)}`;
-    }
+    altInsertAt = afterHintIndex;
+    const insertion = `${alternateLink}\n`;
+    withAlternate = `${withHint.slice(0, altInsertAt)}${insertion}${withHint.slice(altInsertAt)}`;
+    altDelta = insertion.length;
   }
 
-  const bodyCloseMatches = [...withAlternate.matchAll(/<\/body\s*>/gi)];
-  if (bodyCloseMatches.length > 0) {
-    const lastBodyClose = bodyCloseMatches.at(-1).index;
-    return `${withAlternate.slice(0, lastBodyClose)}${discoveryMarkup}\n${withAlternate.slice(lastBodyClose)}`;
+  if (points.lastBodyClose !== -1) {
+    const bodyCloseIdx =
+      points.lastBodyClose >= altInsertAt
+        ? points.lastBodyClose + altDelta
+        : points.lastBodyClose;
+    return `${withAlternate.slice(0, bodyCloseIdx)}${discoveryMarkup}\n${withAlternate.slice(bodyCloseIdx)}`;
   }
   return `${withAlternate}\n${discoveryMarkup}`;
 }
@@ -371,9 +497,10 @@ export function createSiteService(
       targetFile,
       (fileEntry) => readBlob(site.id, fileEntry.sha256),
       {
+        origin: url.origin,
         offset,
         maxSliceBytes: SITE_AGENT_PAGE_SLICE_BYTES,
-        maxJsonBytes: SITE_AGENT_EXPORT_LIMIT - 256 * 1024,
+        maxExportBytes: SITE_AGENT_EXPORT_LIMIT,
       },
     );
 
@@ -659,13 +786,31 @@ export function createSiteService(
           files: upload.files,
         };
         const siteKey = keyFor(id, "site.json");
-        await store.create(siteKey, JSON.stringify(site), JSON_TYPE);
+        const existingSite = await readJson(siteKey);
         const publishedAt = Date.parse(finalized.at);
-        if (!Number.isFinite(publishedAt) || now() >= publishedAt + PUBLISH_COMPLETION_WINDOW_MS) {
-          await store.delete(siteKey);
-          check(false, "Site publication timed out; create a new upload", 408);
+        if (!existingSite) {
+          check(
+            Number.isFinite(publishedAt) &&
+              now() < publishedAt + PUBLISH_COMPLETION_WINDOW_MS,
+            "Site publication timed out; create a new upload",
+            408,
+          );
         }
-        await rejectLateWrite(id, siteKey);
+        const created = await store.create(
+          siteKey,
+          JSON.stringify(site),
+          JSON_TYPE,
+        );
+        if (created) {
+          if (
+            !Number.isFinite(publishedAt) ||
+            now() >= publishedAt + PUBLISH_COMPLETION_WINDOW_MS
+          ) {
+            await store.delete(siteKey);
+            check(false, "Site publication timed out; create a new upload", 408);
+          }
+          await rejectLateWrite(id, siteKey);
+        }
         await available(id);
         return reply(201, {
           id,

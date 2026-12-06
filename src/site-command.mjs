@@ -423,7 +423,7 @@ export async function runSiteCommand(action, reference, options = {}) {
 
   const format = options.format ?? "agent";
   check(["agent", "json", "markdown"].includes(format), "Use --format agent, json, or markdown");
-  let effectiveOffset = location.offset ?? 0;
+  let cliOffset = null;
   if (options.offset !== undefined) {
     const rawOffset = String(options.offset);
     if (!/^\d+$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) {
@@ -432,12 +432,19 @@ export async function runSiteCommand(action, reference, options = {}) {
         next: "Provide a valid byte offset. Run `threadshare site --help`.",
       });
     }
-    effectiveOffset = Number(rawOffset);
+    cliOffset = Number(rawOffset);
   }
 
   const site = validatePublicSite(await readDocumentJson(await request(`${location.base}/api/v1/sites/${location.id}`, {}), SITE_JSON_LIMIT));
   check(site.id === location.id, "Invalid site response");
   if (location.expectedHash !== undefined) check(site.revision.startsWith(location.expectedHash), "Site was not found", 404);
+
+  const urlTargetFile =
+    location.page !== null
+      ? resolveSiteTargetFile(site, location.page, location.pageTrailingSlash)
+      : location.kind === "site"
+        ? resolveSiteTargetFile(site, location.subpath, location.trailingSlash)
+        : site.files.find((item) => item.path === site.entry) ?? null;
 
   let targetFile = null;
   if (options.page !== undefined) {
@@ -446,14 +453,18 @@ export async function runSiteCommand(action, reference, options = {}) {
     targetFile = resolveSiteTargetFile(site, normalized, String(options.page).trim().endsWith("/"));
     check(targetFile !== null, `Site file was not found: ${normalized}`, 404);
   } else if (location.page !== null) {
-    targetFile = resolveSiteTargetFile(site, location.page, location.pageTrailingSlash);
+    targetFile = urlTargetFile;
     check(targetFile !== null, `Site file was not found: ${location.page}`, 404);
   } else if (location.kind === "site") {
-    targetFile = resolveSiteTargetFile(site, location.subpath, location.trailingSlash);
+    targetFile = urlTargetFile;
     check(targetFile !== null, `Site file was not found: ${location.subpath ?? site.entry}`, 404);
   } else {
-    targetFile = site.files.find((item) => item.path === site.entry) ?? null;
+    targetFile = urlTargetFile;
   }
+
+  const switchedPage = options.page !== undefined && (!urlTargetFile || !targetFile || urlTargetFile.path !== targetFile.path);
+  const effectiveOffset = cliOffset !== null ? cliOffset : switchedPage ? 0 : (location.offset ?? 0);
+  const useSlice = cliOffset !== null || (location.offset !== null && !switchedPage);
 
   const fetchFileBytes = async (fileEntry) =>
     readSiteFileBytes(await request(`${location.base}/api/v1/sites/${site.id}/files/${fileEntry.path}`, {}), fileEntry.bytes, fileEntry.sha256);
@@ -465,7 +476,7 @@ export async function runSiteCommand(action, reference, options = {}) {
       let sliceMeta = {};
       if (isTextSiteContentType(targetFile.contentType)) {
         const raw = await fetchFileBytes(targetFile);
-        if (options.offset !== undefined || location.offset !== null) {
+        if (useSlice) {
           const sliced = sliceUtf8TargetBytes(raw, effectiveOffset, SITE_AGENT_PAGE_SLICE_BYTES, Infinity);
           content = sliced.text;
           sliceMeta = { startByte: sliced.startByte, endByte: sliced.endByte, totalBytes: sliced.totalBytes, hasMore: sliced.hasMore, nextOffset: sliced.nextOffset };
@@ -482,9 +493,10 @@ export async function runSiteCommand(action, reference, options = {}) {
 
   const activeTarget = targetFile ?? site.files.find((item) => item.path === site.entry) ?? null;
   const { pageMetadata, targetSlice, omittedHtmlCount, truncatedMetadataCount } = await collectSiteAgentMetadata(site, activeTarget, fetchFileBytes, {
+    origin: location.base,
     offset: effectiveOffset,
     maxSliceBytes: SITE_AGENT_PAGE_SLICE_BYTES,
-    maxJsonBytes: SITE_AGENT_EXPORT_LIMIT - 256 * 1024,
+    maxExportBytes: SITE_AGENT_EXPORT_LIMIT,
   });
   return {
     json: false,

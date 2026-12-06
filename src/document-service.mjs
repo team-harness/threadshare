@@ -25,7 +25,7 @@ const headers = {
   "referrer-policy": "no-referrer",
 };
 const HTML_DOCUMENT_CSP =
-  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'";
+  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'";
 const reply = (status, value) =>
   new Response(value === undefined ? null : JSON.stringify(value), {
     status,
@@ -545,17 +545,27 @@ export function createDocumentService(
               assets: upload.assets,
             };
         const docKey = keyFor(id, "document.json");
-        await store.create(
+        const existingDoc = await readJson(docKey);
+        const publishedAt = Date.parse(finalized.at);
+        if (!existingDoc) {
+          check(
+            Number.isFinite(publishedAt) && now() < publishedAt + 300000,
+            "Document publication timed out; create a new upload",
+            408,
+          );
+        }
+        const created = await store.create(
           docKey,
           JSON.stringify(doc),
           JSON_TYPE,
         );
-        const publishedAt = Date.parse(finalized.at);
-        if (!Number.isFinite(publishedAt) || now() >= publishedAt + 300000) {
-          await store.delete(docKey);
-          check(false, "Document publication timed out; create a new upload", 408);
+        if (created) {
+          if (!Number.isFinite(publishedAt) || now() >= publishedAt + 300000) {
+            await store.delete(docKey);
+            check(false, "Document publication timed out; create a new upload", 408);
+          }
+          await rejectLateWrite(id, docKey);
         }
-        await rejectLateWrite(id, docKey);
         await available(id); // A concurrent revoke dominates publication, permanently.
         return reply(201, {
           id,

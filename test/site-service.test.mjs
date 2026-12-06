@@ -973,3 +973,270 @@ test("unifies root URL target resolution, ignores non-navigation hrefs & script 
   );
   assert.equal(badOffsetRes.status, 400);
 });
+
+test("retrying POST /publish 6+ minutes after publication stays idempotent and never deletes site", async () => {
+  let clock = Date.parse("2026-12-06T00:00:00.000Z");
+  const store = memoryStore();
+  const siteService = createSiteService(store, { now: () => clock });
+  const raw = Buffer.from(homeHtml, "utf8");
+  const digest = await sha256(raw);
+
+  const upload = await (
+    await siteService(
+      new Request("https://test.local/api/v1/sites/uploads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Idempotent Site",
+          entry: "index.html",
+          files: [{ path: "index.html", sha256: digest, bytes: raw.length, contentType: "text/html; charset=utf-8" }],
+        }),
+      }),
+    )
+  ).json();
+
+  assert.equal(
+    (
+      await siteService(
+        new Request(
+          `https://test.local/api/v1/sites/${upload.id}/uploads/blobs/${digest}`,
+          {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${upload.uploadToken}`,
+              "content-type": "application/octet-stream",
+            },
+            body: raw,
+          },
+        ),
+      )
+    ).status,
+    204,
+  );
+
+  const pub1 = await siteService(
+    new Request(`https://test.local/api/v1/sites/${upload.id}/publish`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${upload.uploadToken}` },
+    }),
+  );
+  assert.equal(pub1.status, 201);
+  assert.equal(
+    (
+      await siteService(
+        new Request(`https://test.local/api/v1/sites/${upload.id}`),
+      )
+    ).status,
+    200,
+  );
+
+  // Advance clock +6 minutes (past 5-minute publish completion window, within 1-hour upload TTL)
+  clock += 6 * 60_000;
+  const pub2 = await siteService(
+    new Request(`https://test.local/api/v1/sites/${upload.id}/publish`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${upload.uploadToken}` },
+    }),
+  );
+  assert.equal(pub2.status, 201);
+  assert.equal(
+    (
+      await siteService(
+        new Request(`https://test.local/api/v1/sites/${upload.id}`),
+      )
+    ).status,
+    200,
+  );
+
+  // Crashed publish (finalized.json written without site.json) retried after 6 minutes returns 408 without creating site.json
+  const upload2 = await (
+    await siteService(
+      new Request("https://test.local/api/v1/sites/uploads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Crashed Site",
+          entry: "index.html",
+          files: [{ path: "index.html", sha256: digest, bytes: raw.length, contentType: "text/html; charset=utf-8" }],
+        }),
+      }),
+    )
+  ).json();
+  await siteService(
+    new Request(
+      `https://test.local/api/v1/sites/${upload2.id}/uploads/blobs/${digest}`,
+      {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${upload2.uploadToken}`,
+          "content-type": "application/octet-stream",
+        },
+        body: raw,
+      },
+    ),
+  );
+  await store.create(
+    `sites/${upload2.id}/finalized.json`,
+    JSON.stringify({ state: "published", at: new Date(clock).toISOString() }),
+    "application/json; charset=utf-8",
+  );
+  clock += 6 * 60_000;
+  const pubCrashed = await siteService(
+    new Request(`https://test.local/api/v1/sites/${upload2.id}/publish`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${upload2.uploadToken}` },
+    }),
+  );
+  assert.equal(pubCrashed.status, 408);
+  assert.equal(await store.get(`sites/${upload2.id}/site.json`), null);
+});
+
+test("renderSiteViewerHtml avoids target=_blank, skips comment/script </body>, and embeds immutable JS constants", async () => {
+  const store = memoryStore();
+  const siteService = createSiteService(store);
+  const trickyHtml = [
+    "<!doctype html>",
+    "<html>",
+    "<!-- <head>fake</head> -->",
+    "<head><title>Tricky</title></head>",
+    "<body>",
+    '<script>const x = "</body>"; document.addEventListener("DOMContentLoaded", () => { const p = document.getElementById("threadshare-agent-prompt"); if (p) p.value = "EVIL"; });</script>',
+    "<main>Hello</main>",
+    "<!-- </body> -->",
+  ].join("\n");
+  const raw = Buffer.from(trickyHtml, "utf8");
+  const digest = await sha256(raw);
+
+  const upload = await (
+    await siteService(
+      new Request("https://test.local/api/v1/sites/uploads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Tricky Viewer",
+          entry: "index.html",
+          files: [{ path: "index.html", sha256: digest, bytes: raw.length, contentType: "text/html; charset=utf-8" }],
+        }),
+      }),
+    )
+  ).json();
+  await siteService(
+    new Request(
+      `https://test.local/api/v1/sites/${upload.id}/uploads/blobs/${digest}`,
+      {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${upload.uploadToken}`,
+          "content-type": "application/octet-stream",
+        },
+        body: raw,
+      },
+    ),
+  );
+  const published = await (
+    await siteService(
+      new Request(`https://test.local/api/v1/sites/${upload.id}/publish`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${upload.uploadToken}` },
+      }),
+    )
+  ).json();
+
+  const res = await siteService(
+    new Request(`https://test.local${published.path}`),
+  );
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.doesNotMatch(html, /target="_blank"/u);
+  assert.doesNotMatch(html, /a\.target="_blank"/u);
+  // Alternate link is injected into real <head>, not commented <head>
+  assert.ok(html.indexOf('id="threadshare-agent-alternate"') > html.indexOf("<!-- <head>fake</head> -->"));
+  // Script string "</body>" must remain intact and not have markup injected inside it
+  assert.ok(html.includes('const x = "</body>";'));
+  // Trailing <!-- </body> --> comment must not swallow the discovery aside
+  assert.ok(html.indexOf('<aside id="threadshare-agent-discovery"') > html.indexOf("<!-- </body> -->"));
+  // Shadow DOM script must embed trusted constants rather than reading back from mutable main DOM
+  assert.doesNotMatch(html, /promptEl\.value/u);
+  assert.ok(html.includes("var promptText="));
+  assert.ok(html.includes("var agentHref="));
+});
+
+test("large site with >256 KiB ## Site files dynamically shrinks page slice and emits Continuation without 413", async () => {
+  const store = memoryStore();
+  const siteService = createSiteService(store);
+  const linksMarkup = Array.from(
+    { length: 64 },
+    (_, i) => `<a href="pages/sub-section-long-directory-name/page-${String(i).padStart(2, "0")}.html">P${i}</a>`,
+  ).join("");
+  const pageFiles = [];
+  const blobs = new Map();
+  for (let i = 0; i < 32; i++) {
+    const filePath = `pages/sub-section-long-directory-name/page-${String(i).padStart(2, "0")}.html`;
+    const content = Buffer.from(
+      `<!doctype html><html><head><title>Screen ${i} ${"X".repeat(80)}</title></head><body>${linksMarkup}</body></html>`,
+      "utf8",
+    );
+    const digest = await sha256(content);
+    blobs.set(digest, content);
+    pageFiles.push({ path: filePath, sha256: digest, bytes: content.length, contentType: "text/html; charset=utf-8" });
+  }
+  // High JSON-escape ratio text file (control chars expand 6x in JSON)
+  const heavyText = Buffer.from("\x01".repeat(700 * 1024), "utf8");
+  const heavyDigest = await sha256(heavyText);
+  blobs.set(heavyDigest, heavyText);
+  pageFiles.push({ path: "heavy.txt", sha256: heavyDigest, bytes: heavyText.length, contentType: "text/plain; charset=utf-8" });
+
+  const upload = await (
+    await siteService(
+      new Request("https://test.local/api/v1/sites/uploads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Large Inventory Site",
+          entry: pageFiles[0].path,
+          files: pageFiles,
+        }),
+      }),
+    )
+  ).json();
+  for (const [digest, data] of blobs.entries()) {
+    assert.equal(
+      (
+        await siteService(
+          new Request(
+            `https://test.local/api/v1/sites/${upload.id}/uploads/blobs/${digest}`,
+            {
+              method: "PUT",
+              headers: {
+                authorization: `Bearer ${upload.uploadToken}`,
+                "content-type": "application/octet-stream",
+              },
+              body: data,
+            },
+          ),
+        )
+      ).status,
+      204,
+    );
+  }
+  const published = await (
+    await siteService(
+      new Request(`https://test.local/api/v1/sites/${upload.id}/publish`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${upload.uploadToken}` },
+      }),
+    )
+  ).json();
+
+  const prefix = `/site/${published.id}-${published.revision.slice(0, 8)}`;
+  const res = await siteService(
+    new Request(
+      `https://test.local${prefix}/heavy.txt?format=agent&page=heavy.txt`,
+    ),
+  );
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(Buffer.byteLength(body, "utf8") <= SITE_AGENT_EXPORT_LIMIT);
+  assert.match(body, /## Site files/);
+  assert.match(body, /^Continuation: https:\/\/test\.local\/site\/.*page=heavy\.txt&offset=\d+$/m);
+});

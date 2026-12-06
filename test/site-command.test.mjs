@@ -329,6 +329,39 @@ test("CLI root URL resolution matches HTTP Human & Agent views when both index.h
     ])
   ).stdout;
   assert.match(cliContinued, /; complete\)/);
+
+  // Switching to a shorter page via --page on a continuation URL resets offset to 0 unless --offset is explicit
+  const switchedPageOut = (
+    await exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "read",
+      contUrl,
+      "--page",
+      "index.html",
+    ])
+  ).stdout;
+  assert.match(switchedPageOut, /## Page \("index\.html", JSON-quoted\)/);
+  assert.ok(switchedPageOut.includes("Directory Root"));
+
+  const switchedPageWithOffset = JSON.parse(
+    (
+      await exec(process.execPath, [
+        "bin/threadshare.mjs",
+        "site",
+        "read",
+        contUrl,
+        "--page",
+        "index.html",
+        "--offset",
+        "4",
+        "--format",
+        "json",
+      ])
+    ).stdout,
+  );
+  assert.equal(switchedPageWithOffset.page, "index.html");
+  assert.equal(switchedPageWithOffset.startByte, 4);
 });
 
 test("prepareSite rejects symlinks and unsupported file extensions", async (t) => {
