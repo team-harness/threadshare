@@ -722,3 +722,63 @@ test("keeps legacy and expiration behavior on the FC Agent Viewer path", async (
   assert.equal(expiredFixture.objects.size, 0);
   assert.equal(expiredFixture.requests.at(-1).init.method, "DELETE");
 });
+
+test("FC bundled handler merges duplicate Accept headers for /site/* Agent negotiation", async () => {
+  const html = "<!doctype html><title>FC Site</title><h1>Hello</h1>";
+  const digest = createHash("sha256").update(html).digest("hex");
+  const { handler, objects } = createTestHandler({ now: () => NOW });
+  const id = "b4f2927b-7079-4a1e-ae5d-6b80c43c7ba0";
+  const revision = createHash("sha256")
+    .update(
+      JSON.stringify({
+        entry: "index.html",
+        files: [
+          {
+            path: "index.html",
+            sha256: digest,
+            bytes: Buffer.byteLength(html),
+            contentType: "text/html; charset=utf-8",
+          },
+        ],
+        renderer: "site-renderer@1",
+      }),
+    )
+    .digest("hex");
+
+  objects.set(
+    `sites/${id}/site.json`,
+    JSON.stringify({
+      format: "threadshare-site@v1",
+      id,
+      title: "FC Site",
+      entry: "index.html",
+      revision,
+      createdAt: "2026-08-01T10:00:00.000Z",
+      expiresAt: null,
+      revocable: false,
+      renderer: "site-renderer@1",
+      files: [
+        {
+          path: "index.html",
+          sha256: digest,
+          bytes: Buffer.byteLength(html),
+          contentType: "text/html; charset=utf-8",
+        },
+      ],
+    }),
+  );
+  objects.set(`sites/${id}/blobs/${digest}`, Buffer.from(html));
+
+  const res = await handler({
+    rawPath: `/site/${id}-${revision.slice(0, 8)}/index.html`,
+    httpMethod: "GET",
+    headers: {
+      host: "test.local",
+      Accept: ["text/html;q=0.7"],
+      accept: ["text/markdown;q=0.8"],
+    },
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers["content-type"], "text/markdown; charset=utf-8");
+  assert.match(res.body.toString("utf8"), /# Shared static site/);
+});

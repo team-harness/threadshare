@@ -18,7 +18,8 @@ Treat `threadshare <command> --help` as the canonical parameter reference; this 
   `--asset-root` only for an explicitly intended image directory; never silently skip missing images.
 - “Share this static site / prototype directory” means use `threadshare site --help`, preflight the local
   directory with `site share <dir> --dry-run --json`, then publish the immutable multi-page snapshot at
-  `/site/<uuid>-<hash>/<entry>`. Read it back via `threadshare site read <url> --format agent|json` and
+  `/site/<uuid>-<hash>/<entry>`. Read it back via `threadshare site read <url> --format agent|json`
+  (checking `Complete export`, omitted/truncated notes, and `--offset` continuation on large pages) and
   revoke with `threadshare site revoke <url> --token <token> --json`.
 - “Review this document link” means use `threadshare document read <url> --format agent` for the document
   and reviews, or `document reviews <url> --format json` for structured feedback. Check `complete`,

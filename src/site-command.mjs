@@ -2,9 +2,11 @@ import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
-import { cliDiagnostic } from "./cli-contract.mjs";
+import { DEFAULT_THREADSHARE_URL, cliDiagnostic } from "./cli-contract.mjs";
 import { readDocumentJson } from "./document-read.mjs";
 import {
+  SITE_AGENT_EXPORT_LIMIT,
+  SITE_AGENT_PAGE_SLICE_BYTES,
   SITE_LIMITS,
   SITE_RENDERER,
   UUID,
@@ -22,6 +24,7 @@ import {
   sha256,
   siteContentTypeForPath,
   siteEntryPath,
+  sliceUtf8TargetBytes,
   validatePublicSite,
   validateSiteFilesDeclaration,
   verifySitePayloadBytes,
@@ -33,11 +36,7 @@ async function verifyDirectoryChainIntact(rootDir, relPath, dirInodes) {
   const rootStat = await lstat(rootDir, { bigint: true });
   const expectedRoot = dirInodes.get("");
   check(
-    !rootStat.isSymbolicLink() &&
-      rootStat.isDirectory() &&
-      expectedRoot &&
-      rootStat.dev === expectedRoot.dev &&
-      rootStat.ino === expectedRoot.ino,
+    !rootStat.isSymbolicLink() && rootStat.isDirectory() && expectedRoot && rootStat.dev === expectedRoot.dev && rootStat.ino === expectedRoot.ino,
     "Static site root directory changed during preparation; retry sharing",
   );
   const parts = relPath.split("/");
@@ -50,11 +49,7 @@ async function verifyDirectoryChainIntact(rootDir, relPath, dirInodes) {
     const st = await lstat(curAbs, { bigint: true });
     const expected = dirInodes.get(curRel);
     check(
-      !st.isSymbolicLink() &&
-        st.isDirectory() &&
-        expected &&
-        st.dev === expected.dev &&
-        st.ino === expected.ino,
+      !st.isSymbolicLink() && st.isDirectory() && expected && st.dev === expected.dev && st.ino === expected.ino,
       "Directory changed or became a symlink while reading site files; retry sharing",
     );
   }
@@ -65,31 +60,20 @@ async function readSnapshot(rootDir, item, dirInodes, limit) {
   try {
     const before = await handle.stat({ bigint: true });
     check(
-      before.isFile() &&
-        before.dev === item.dev &&
-        before.ino === item.ino &&
-        before.size > 0 &&
-        before.size <= BigInt(limit),
+      before.isFile() && before.dev === item.dev && before.ino === item.ino && before.size > 0 && before.size <= BigInt(limit),
       "Site file is empty, unsupported, replaced, or exceeds 32 MiB",
     );
     await verifyDirectoryChainIntact(rootDir, item.relPath, dirInodes);
     const data = Buffer.alloc(Number(before.size));
     let offset = 0;
     while (offset < data.length) {
-      const { bytesRead } = await handle.read(
-        data,
-        offset,
-        data.length - offset,
-        offset,
-      );
+      const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
       check(bytesRead > 0, "File changed while reading");
       offset += bytesRead;
     }
     const after = await handle.stat({ bigint: true });
     check(
-      before.size === after.size &&
-        before.mtimeNs === after.mtimeNs &&
-        before.ctimeNs === after.ctimeNs,
+      before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs,
       "File changed while reading; retry sharing",
     );
     return data;
@@ -98,17 +82,9 @@ async function readSnapshot(rootDir, item, dirInodes, limit) {
   }
 }
 
-async function collectDirectoryFiles(
-  rootDir,
-  state,
-  currentDir = rootDir,
-  relPrefix = "",
-  depth = 1,
-) {
+async function collectDirectoryFiles(rootDir, state, currentDir = rootDir, relPrefix = "", depth = 1) {
   check(depth <= SITE_LIMITS.depth, `Site directory nesting exceeds ${SITE_LIMITS.depth} levels`);
-  const entries = (await readdir(currentDir, { withFileTypes: true })).sort((a, b) =>
-    a.name.localeCompare(b.name),
-  );
+  const entries = (await readdir(currentDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     if (entry.name.startsWith(".")) continue;
     const fullPath = path.join(currentDir, entry.name);
@@ -121,23 +97,11 @@ async function collectDirectoryFiles(
       continue;
     }
     if (!info.isFile()) continue;
-    check(
-      state.files.length < SITE_LIMITS.files,
-      `At most ${SITE_LIMITS.files} files are supported per static site`,
-    );
+    check(state.files.length < SITE_LIMITS.files, `At most ${SITE_LIMITS.files} files are supported per static site`);
     check(isValidSitePath(relPath), `Invalid site file name: ${relPath}`);
     const contentType = siteContentTypeForPath(relPath);
-    check(
-      contentType !== null,
-      `Unsupported static site file extension: ${path.extname(entry.name) || entry.name}`,
-    );
-    state.files.push({
-      fullPath,
-      relPath,
-      contentType,
-      dev: info.dev,
-      ino: info.ino,
-    });
+    check(contentType !== null, `Unsupported static site file extension: ${path.extname(entry.name) || entry.name}`);
+    state.files.push({ fullPath, relPath, contentType, dev: info.dev, ino: info.ino });
   }
 }
 
@@ -147,33 +111,24 @@ function resolveDefaultEntry(files, designMeta) {
   const byPath = new Set(files.map((item) => item.path));
   if (Array.isArray(designMeta?.artboards)) {
     for (const artboard of designMeta.artboards) {
-      if (
-        typeof artboard?.file === "string" &&
-        byPath.has(artboard.file) &&
-        isHtmlSitePath(artboard.file)
-      ) {
+      if (typeof artboard?.file === "string" && byPath.has(artboard.file) && isHtmlSitePath(artboard.file)) {
         return artboard.file;
       }
     }
   }
-  const rootHtml = files.find((item) => !item.path.includes("/") && isHtmlSitePath(item.path));
-  if (rootHtml) return rootHtml.path;
-  const anyHtml = files.find((item) => isHtmlSitePath(item.path));
-  return anyHtml?.path ?? null;
+  return (
+    files.find((item) => !item.path.includes("/") && isHtmlSitePath(item.path))?.path ??
+    files.find((item) => isHtmlSitePath(item.path))?.path ??
+    null
+  );
 }
 
 export async function prepareSite(directory, { entry: explicitEntry } = {}) {
   const root = await realpath(directory);
   const rootStat = await lstat(root, { bigint: true });
-  check(
-    !rootStat.isSymbolicLink() && rootStat.isDirectory(),
-    "Provide a directory containing static site files",
-  );
+  check(!rootStat.isSymbolicLink() && rootStat.isDirectory(), "Provide a directory containing static site files");
 
-  const scanState = {
-    files: [],
-    dirInodes: new Map([["", { dev: rootStat.dev, ino: rootStat.ino }]]),
-  };
+  const scanState = { files: [], dirInodes: new Map([["", { dev: rootStat.dev, ino: rootStat.ino }]]) };
   await collectDirectoryFiles(root, scanState);
   check(scanState.files.length > 0, "Static site directory is empty");
 
@@ -188,68 +143,45 @@ export async function prepareSite(directory, { entry: explicitEntry } = {}) {
     verifySitePayloadBytes(data, item.contentType);
     const digest = await sha256(data);
     if (!blobs.has(digest)) {
-      check(
-        runningUniqueBytes + data.length <= SITE_LIMITS.total,
-        "Site exceeds 64 MiB deduplicated limit",
-        413,
-      );
+      check(runningUniqueBytes + data.length <= SITE_LIMITS.total, "Site exceeds 64 MiB deduplicated limit", 413);
       runningUniqueBytes += data.length;
       blobs.set(digest, data);
     }
-    files.push({
-      path: item.relPath,
-      sha256: digest,
-      bytes: data.length,
-      contentType: item.contentType,
-    });
+    files.push({ path: item.relPath, sha256: digest, bytes: data.length, contentType: item.contentType });
     if (isHtmlSitePath(item.relPath)) {
       const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
-      htmlMetadataByPath.set(item.relPath, extractHtmlMetadata(text, item.relPath));
+      htmlMetadataByPath.set(item.relPath, extractHtmlMetadata(text, item.relPath, { maxScanChars: text.length, maxNavRefs: SITE_LIMITS.files }));
     } else if (item.relPath === "design.json") {
       try {
-        designMeta = JSON.parse(
-          new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data),
-        );
+        designMeta = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data));
       } catch {
         designMeta = null;
       }
     }
   }
 
-  const entry =
-    explicitEntry !== undefined
-      ? normalizeSitePath(explicitEntry)
-      : resolveDefaultEntry(files, designMeta);
-  check(
-    entry !== null && isValidSitePath(entry) && isHtmlSitePath(entry),
-    "Static site must contain an HTML entry file",
-  );
+  const entry = explicitEntry !== undefined ? normalizeSitePath(explicitEntry) : resolveDefaultEntry(files, designMeta);
+  check(entry !== null && isValidSitePath(entry) && isHtmlSitePath(entry), "Static site must contain an HTML entry file");
   const { uniqueBytes, uniqueBlobCount } = validateSiteFilesDeclaration(files, entry);
 
   const pathSet = new Set(files.map((item) => item.path));
   const brokenLinks = [];
+  const truncatedLinkPages = [];
   const entryTitle = htmlMetadataByPath.get(entry)?.title ?? null;
   for (const item of files) {
     if (!isHtmlSitePath(item.path)) continue;
     const meta = htmlMetadataByPath.get(item.path);
     if (!meta) continue;
+    if (meta.linksTruncated) truncatedLinkPages.push(item.path);
     for (const target of meta.links) {
-      if (
-        target === "__ESCAPE__" ||
-        (!pathSet.has(target) && findDirectoryIndex(files, target) === null)
-      ) {
+      if (target === "__ESCAPE__" || (!pathSet.has(target) && findDirectoryIndex(files, target) === null)) {
         brokenLinks.push({ from: item.path, target });
       }
     }
   }
 
-  const fallbackTitle =
-    (typeof designMeta?.title === "string" && designMeta.title.trim()) ||
-    path.basename(root).trim() ||
-    "Static site";
-  const title = (entryTitle || fallbackTitle)
-    .slice(0, 200)
-    .replace(/[\uD800-\uDBFF]$/, "");
+  const fallbackTitle = (typeof designMeta?.title === "string" && designMeta.title.trim()) || path.basename(root).trim() || "Static site";
+  const title = (entryTitle || fallbackTitle).slice(0, 200).replace(/[\uD800-\uDBFF]$/, "");
 
   return {
     declaration: { title, entry, files },
@@ -259,51 +191,59 @@ export async function prepareSite(directory, { entry: explicitEntry } = {}) {
     totalBytes: files.reduce((sum, item) => sum + item.bytes, 0),
     htmlCount: files.filter((item) => isHtmlSitePath(item.path)).length,
     brokenLinks,
+    truncatedLinkPages,
   };
 }
 
 export function siteLocation(reference, base) {
-  let url;
   if (UUID.test(reference)) {
-    url = new URL(`/api/v1/sites/${reference}`, base);
-  } else {
-    url = new URL(reference);
+    const id = reference.toLowerCase();
+    const url = new URL(`/api/v1/sites/${id}`, base);
+    check(["http:", "https:"].includes(url.protocol) && !url.username && !url.password, "Use an HTTP(S) site link");
+    return { kind: "api", id, base: url.origin, url: `${url.origin}/api/v1/sites/${id}`, subpath: null, trailingSlash: false, page: null, pageTrailingSlash: false, offset: null };
   }
-  check(
-    ["http:", "https:"].includes(url.protocol) &&
-      !url.username &&
-      !url.password,
-    "Use an HTTP(S) site link",
-  );
+  const url = new URL(reference);
+  check(["http:", "https:"].includes(url.protocol) && !url.username && !url.password, "Use an HTTP(S) site link");
   const siteRoute = parseSiteRequestPath(url.pathname);
   if (siteRoute) {
+    const pageParams = url.searchParams.getAll("page");
+    check(pageParams.length <= 1, "Provide at most one page query parameter");
+    let page = null;
+    let pageTrailingSlash = false;
+    if (pageParams.length === 1) {
+      const normalizedPage = normalizeSitePath(pageParams[0]);
+      check(isValidSitePath(normalizedPage), "Invalid page query parameter");
+      page = normalizedPage;
+      pageTrailingSlash = pageParams[0].trim().endsWith("/");
+    }
+    const offsetParams = url.searchParams.getAll("offset");
+    check(offsetParams.length <= 1, "Provide at most one offset query parameter");
+    let offset = null;
+    if (offsetParams.length === 1) {
+      check(/^\d+$/.test(offsetParams[0]) && Number.isSafeInteger(Number(offsetParams[0])), "Invalid offset query parameter");
+      offset = Number(offsetParams[0]);
+    }
     return {
+      kind: "site",
       id: siteRoute.id,
       base: url.origin,
       url: `${url.origin}${url.pathname}`,
       expectedHash: siteRoute.hash,
-      subpath:
-        siteRoute.subpath && siteRoute.subpath !== "" ? siteRoute.subpath : null,
+      subpath: siteRoute.subpath,
       trailingSlash: Boolean(siteRoute.trailingSlash),
+      page,
+      pageTrailingSlash,
+      offset,
     };
   }
   const apiId = /^\/api\/v1\/sites\/([^/]+)$/.exec(url.pathname)?.[1];
-  check(UUID.test(apiId ?? ""), "Use a static site share link or UUID");
-  return {
-    id: apiId,
-    base: url.origin,
-    url: `${url.origin}/api/v1/sites/${apiId}`,
-    subpath: null,
-    trailingSlash: false,
-  };
+  check(UUID.test(apiId ?? "") && !url.search && !url.hash, "Use a static site share link or UUID");
+  const id = apiId.toLowerCase();
+  return { kind: "api", id, base: url.origin, url: `${url.origin}/api/v1/sites/${id}`, subpath: null, trailingSlash: false, page: null, pageTrailingSlash: false, offset: null };
 }
 
 async function readSiteFileBytes(response, expectedBytes, expectedSha256) {
-  check(
-    response.ok,
-    `Site file request failed (${response.status})`,
-    response.status,
-  );
+  check(response.ok, `Site file request failed (${response.status})`, response.status);
   const reader = response.body.getReader();
   const chunks = [];
   let total = 0;
@@ -325,58 +265,34 @@ async function readSiteFileBytes(response, expectedBytes, expectedSha256) {
     data.set(chunk, offset);
     offset += chunk.length;
   }
-  check(
-    data.length === expectedBytes && (await sha256(data)) === expectedSha256,
-    "Site file bytes do not match manifest digest",
-  );
+  check(data.length === expectedBytes && (await sha256(data)) === expectedSha256, "Site file bytes do not match manifest digest");
   return data;
 }
 
 export async function runSiteCommand(action, reference, options = {}) {
   const { fetchImpl = fetch } = options;
-  const endpoint = new URL(options.url);
+  const hasExplicitUrl = options.url !== undefined || (options.suppliedOptions ?? []).includes("url");
+  const endpoint = new URL(options.url ?? DEFAULT_THREADSHARE_URL);
   check(
-    ["http:", "https:"].includes(endpoint.protocol) &&
-      !endpoint.username &&
-      !endpoint.password &&
-      endpoint.pathname === "/" &&
-      !endpoint.search &&
-      !endpoint.hash,
+    ["http:", "https:"].includes(endpoint.protocol) && !endpoint.username && !endpoint.password && endpoint.pathname === "/" && !endpoint.search && !endpoint.hash,
     "Use a server HTTP(S) origin",
   );
   const allowed = {
     share: ["entry", "dry-run", "expires", "revoke", "json", "url"],
-    read: ["format", "page", "url"],
+    read: ["format", "page", "offset", "url"],
     revoke: ["token", "json", "url"],
   };
   check(Object.hasOwn(allowed, action), "Use site share, read, or revoke");
   for (const option of options.suppliedOptions ?? []) {
-    check(
-      allowed[action].includes(option),
-      `--${option} is not valid for site ${action}`,
-    );
+    check(allowed[action].includes(option), `--${option} is not valid for site ${action}`);
   }
-  const request = (url, init) =>
-    fetchImpl(url, {
-      ...init,
-      redirect: "error",
-      signal: AbortSignal.timeout(60000),
-    });
+  const request = (url, init) => fetchImpl(url, { ...init, redirect: "error", signal: AbortSignal.timeout(60000) });
 
   async function rejectKnownFailure(response) {
-    if (
-      response.status < 400 ||
-      response.status >= 500 ||
-      [408, 425, 429].includes(response.status)
-    ) {
-      return;
-    }
+    if (response.status < 400 || response.status >= 500 || [408, 425, 429].includes(response.status)) return;
     let detail = `Server rejected site request (${response.status})`;
     try {
-      const body = await readDocumentJson(
-        new Response(response.body, { headers: response.headers }),
-        32768,
-      );
+      const body = await readDocumentJson(new Response(response.body, { headers: response.headers }), 32768);
       if (typeof body.error === "string") detail += `: ${body.error.slice(0, 500)}`;
     } catch {
       /* Status alone proves rejection. */
@@ -390,9 +306,7 @@ export async function runSiteCommand(action, reference, options = {}) {
   if (action === "share") {
     const prepared = await prepareSite(reference, { entry: options.entry });
     const { declaration, blobs } = prepared;
-    if (options.expiresInSeconds !== undefined) {
-      declaration.expiresInSeconds = options.expiresInSeconds;
-    }
+    if (options.expiresInSeconds !== undefined) declaration.expiresInSeconds = options.expiresInSeconds;
     const token = options.revoke ? randomBytes(32).toString("base64url") : null;
     if (token) declaration.revokeTokenSha256 = await sha256(token);
 
@@ -412,6 +326,8 @@ export async function runSiteCommand(action, reference, options = {}) {
           uniqueBytes: prepared.uniqueBytes,
           brokenLinkCount: prepared.brokenLinks.length,
           brokenLinks: prepared.brokenLinks,
+          truncatedLinkPageCount: prepared.truncatedLinkPages.length,
+          truncatedLinkPages: prepared.truncatedLinkPages,
         },
       };
     }
@@ -424,10 +340,7 @@ export async function runSiteCommand(action, reference, options = {}) {
     });
     await rejectKnownFailure(uploadResponse);
     const upload = await readDocumentJson(uploadResponse);
-    check(
-      UUID.test(upload.id) && /^[A-Za-z0-9_-]{43}$/.test(upload.uploadToken),
-      "Invalid upload response",
-    );
+    check(UUID.test(upload.id) && /^[A-Za-z0-9_-]{43}$/.test(upload.uploadToken), "Invalid upload response");
     const authorization = `Bearer ${upload.uploadToken}`;
     for (const [digest, data] of blobs) {
       const type = declaration.files.find((item) => item.sha256 === digest).contentType;
@@ -437,46 +350,25 @@ export async function runSiteCommand(action, reference, options = {}) {
         body: data,
       });
       await rejectKnownFailure(response);
-      check(
-        response.status === 204,
-        `Site blob upload failed (${response.status}); no publication was attempted`,
-      );
+      check(response.status === 204, `Site blob upload failed (${response.status}); no publication was attempted`);
     }
 
-    const expectedRevision = await sha256(
-      JSON.stringify({
-        entry: declaration.entry,
-        files: declaration.files,
-        renderer: SITE_RENDERER,
-      }),
-    );
-    const expectedPath = siteEntryPath({
-      id: upload.id,
-      revision: expectedRevision,
-      entry: declaration.entry,
-    });
+    const expectedRevision = await sha256(JSON.stringify({ entry: declaration.entry, files: declaration.files, renderer: SITE_RENDERER }));
+    const expectedPath = siteEntryPath({ id: upload.id, revision: expectedRevision, entry: declaration.entry });
     const url = `${endpoint.origin}${expectedPath}`;
     let published;
     try {
-      const response = await request(`${base}/${upload.id}/publish`, {
-        method: "POST",
-        headers: { authorization },
-      });
+      const response = await request(`${base}/${upload.id}/publish`, { method: "POST", headers: { authorization } });
       await rejectKnownFailure(response);
       published = await readDocumentJson(response);
-      const expires =
-        published.expiresAt === null ? null : Date.parse(published.expiresAt);
+      const expires = published.expiresAt === null ? null : Date.parse(published.expiresAt);
       check(
         published.id === upload.id &&
           published.revocable === !!token &&
           published.revision === expectedRevision &&
           published.entry === declaration.entry &&
           published.path === expectedPath &&
-          (options.expiresInSeconds === undefined
-            ? expires === null
-            : Number.isFinite(expires) &&
-              expires > Date.now() &&
-              expires <= Date.now() + options.expiresInSeconds * 1000),
+          (options.expiresInSeconds === undefined ? expires === null : Number.isFinite(expires) && expires > Date.now() && expires <= Date.now() + options.expiresInSeconds * 1000),
         "Site publication could not be verified",
       );
     } catch (error) {
@@ -488,9 +380,7 @@ export async function runSiteCommand(action, reference, options = {}) {
           command: "site",
           result: url,
           next: "Read this site URL to verify it; retain the capability below if revocation was requested.",
-          secretLines: token
-            ? [`Unconfirmed revoke capability (secret, save privately): ${token}`]
-            : [],
+          secretLines: token ? [`Unconfirmed revoke capability (secret, save privately): ${token}`] : [],
         },
       );
     }
@@ -510,83 +400,92 @@ export async function runSiteCommand(action, reference, options = {}) {
   }
 
   const location = siteLocation(reference, endpoint.origin);
-  if (action === "revoke") {
-    check(
-      /^[A-Za-z0-9_-]{43}$/.test(options.token ?? ""),
-      "Provide the saved revoke token with --token",
-    );
-    const response = await request(
-      `${location.base}/api/v1/sites/${location.id}`,
+  if (hasExplicitUrl && location.base !== endpoint.origin) {
+    throw cliDiagnostic(
+      "TS_SHARE_URL_INVALID",
+      "The site link origin does not match the configured Threadshare service URL.",
       {
-        method: "DELETE",
-        headers: { authorization: `Bearer ${options.token}` },
+        command: "site",
+        next: "Pass a matching --url, pass only the site UUID with --url, or omit --url when using a trusted self-hosted site link.",
       },
     );
+  }
+
+  if (action === "revoke") {
+    check(/^[A-Za-z0-9_-]{43}$/.test(options.token ?? ""), "Provide the saved revoke token with --token");
+    const response = await request(`${location.base}/api/v1/sites/${location.id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${options.token}` },
+    });
     check(response.status === 204, `Site revoke failed (${response.status})`);
     return { json: options.json, value: { id: location.id, revoked: true } };
   }
 
   const format = options.format ?? "agent";
-  check(
-    ["agent", "json", "markdown"].includes(format),
-    "Use --format agent, json, or markdown",
-  );
-  const site = validatePublicSite(
-    await readDocumentJson(
-      await request(`${location.base}/api/v1/sites/${location.id}`, {}),
-      SITE_JSON_LIMIT,
-    ),
-  );
-  check(site.id === location.id, "Invalid site response");
-  if (location.expectedHash !== undefined) {
-    check(site.revision.startsWith(location.expectedHash), "Site was not found", 404);
+  check(["agent", "json", "markdown"].includes(format), "Use --format agent, json, or markdown");
+  let effectiveOffset = location.offset ?? 0;
+  if (options.offset !== undefined) {
+    const rawOffset = String(options.offset);
+    if (!/^\d+$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) {
+      throw cliDiagnostic("TS_USAGE_INVALID_VALUE", "--offset must be a non-negative safe integer.", {
+        command: "site",
+        next: "Provide a valid byte offset. Run `threadshare site --help`.",
+      });
+    }
+    effectiveOffset = Number(rawOffset);
   }
+
+  const site = validatePublicSite(await readDocumentJson(await request(`${location.base}/api/v1/sites/${location.id}`, {}), SITE_JSON_LIMIT));
+  check(site.id === location.id, "Invalid site response");
+  if (location.expectedHash !== undefined) check(site.revision.startsWith(location.expectedHash), "Site was not found", 404);
 
   let targetFile = null;
   if (options.page !== undefined) {
     const normalized = normalizeSitePath(options.page);
-    targetFile = resolveSiteTargetFile(
-      site,
-      normalized,
-      String(options.page).trim().endsWith("/"),
-    );
+    check(isValidSitePath(normalized), "Invalid --page path");
+    targetFile = resolveSiteTargetFile(site, normalized, String(options.page).trim().endsWith("/"));
     check(targetFile !== null, `Site file was not found: ${normalized}`, 404);
-  } else if (location.subpath !== null) {
-    targetFile = resolveSiteTargetFile(
-      site,
-      location.subpath,
-      location.trailingSlash,
-    );
-    check(targetFile !== null, `Site file was not found: ${location.subpath}`, 404);
+  } else if (location.page !== null) {
+    targetFile = resolveSiteTargetFile(site, location.page, location.pageTrailingSlash);
+    check(targetFile !== null, `Site file was not found: ${location.page}`, 404);
+  } else if (location.kind === "site") {
+    targetFile = resolveSiteTargetFile(site, location.subpath, location.trailingSlash);
+    check(targetFile !== null, `Site file was not found: ${location.subpath ?? site.entry}`, 404);
   } else {
     targetFile = site.files.find((item) => item.path === site.entry) ?? null;
   }
 
-  const fetchFileText = async (fileEntry) => {
-    const raw = await readSiteFileBytes(
-      await request(`${location.base}/api/v1/sites/${site.id}/files/${fileEntry.path}`, {}),
-      fileEntry.bytes,
-      fileEntry.sha256,
-    );
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
-  };
+  const fetchFileBytes = async (fileEntry) =>
+    readSiteFileBytes(await request(`${location.base}/api/v1/sites/${site.id}/files/${fileEntry.path}`, {}), fileEntry.bytes, fileEntry.sha256);
 
+  const pageExplicitlySelected = options.page !== undefined || location.page !== null || options.offset !== undefined || location.offset !== null;
   if (format === "json") {
-    if (options.page !== undefined && targetFile) {
-      const content = isTextSiteContentType(targetFile.contentType)
-        ? await fetchFileText(targetFile)
-        : null;
-      return {
-        json: true,
-        value: { site, page: targetFile.path, content },
-      };
+    if (pageExplicitlySelected && targetFile) {
+      let content = null;
+      let sliceMeta = {};
+      if (isTextSiteContentType(targetFile.contentType)) {
+        const raw = await fetchFileBytes(targetFile);
+        if (options.offset !== undefined || location.offset !== null) {
+          const sliced = sliceUtf8TargetBytes(raw, effectiveOffset, SITE_AGENT_PAGE_SLICE_BYTES, Infinity);
+          content = sliced.text;
+          sliceMeta = { startByte: sliced.startByte, endByte: sliced.endByte, totalBytes: sliced.totalBytes, hasMore: sliced.hasMore, nextOffset: sliced.nextOffset };
+        } else {
+          content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
+        }
+      } else {
+        check(effectiveOffset === 0, "Byte offset is only supported for text site files");
+      }
+      return { json: true, value: { site, page: targetFile.path, content, ...sliceMeta } };
     }
     return { json: true, value: site };
   }
 
   const activeTarget = targetFile ?? site.files.find((item) => item.path === site.entry) ?? null;
-  const { pageMetadata, targetText, omittedHtmlCount } =
-    await collectSiteAgentMetadata(site, activeTarget, fetchFileText);
+  const { pageMetadata, targetSlice, omittedHtmlCount, truncatedMetadataCount } = await collectSiteAgentMetadata(site, activeTarget, fetchFileBytes, {
+    offset: effectiveOffset,
+    maxSliceBytes: SITE_AGENT_PAGE_SLICE_BYTES,
+    maxJsonBytes: SITE_AGENT_EXPORT_LIMIT - 256 * 1024,
+  });
   return {
     json: false,
     value: formatSiteAgentReport({
@@ -594,8 +493,10 @@ export async function runSiteCommand(action, reference, options = {}) {
       site,
       pageMetadata,
       targetFile: activeTarget,
-      targetText,
+      targetSlice,
       omittedHtmlCount,
+      truncatedMetadataCount,
+      maxBytes: SITE_AGENT_EXPORT_LIMIT,
     }),
   };
 }

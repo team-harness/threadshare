@@ -22,7 +22,7 @@ import {
   selectAgentTranscript,
 } from "./src/agent-transcript.mjs";
 import { createDocumentService, sweepDocuments } from './src/document-service.mjs';
-import { createSiteService } from './src/site-service.mjs';
+import { createSiteService, sweepSites } from './src/site-service.mjs';
 import { documentR2Store } from './src/document-r2-store.mjs';
 import { documentAgentResponse } from './src/document-read.mjs';
 import { FLOWCHART_FRAME_CSP, FLOWCHART_FRAME_HTML } from './document-viewer/frame-html.mjs';
@@ -46,6 +46,7 @@ interface Env {
   ASSETS: Fetcher;
   THREADSHARE_BUCKET: ChatShareBucket;
   THREADSHARE_DOCUMENT_CLEANUP_BATCH_SIZE?: string;
+  THREADSHARE_SITE_CLEANUP_BATCH_SIZE?: string;
 }
 
 interface WorkerOptions {
@@ -182,10 +183,42 @@ export function createWorker({ now = Date.now }: WorkerOptions = {}) {
   return {
     async scheduled(_event, env): Promise<void> {
       const store = documentR2Store(env.THREADSHARE_BUCKET);
-      const saved = await store.get('document-maintenance-cursor.json');
-      const cursor = saved ? JSON.parse(new TextDecoder().decode(saved)).cursor : null;
-      await sweepDocuments(store, { cursor, now, batchSize: Number(env.THREADSHARE_DOCUMENT_CLEANUP_BATCH_SIZE ?? 50),
-        onProgress: (cursor) => env.THREADSHARE_BUCKET.put('document-maintenance-cursor.json', JSON.stringify({cursor}), { httpMetadata: { contentType: JSON_CONTENT_TYPE } }) });
+      const runDocSweep = async () => {
+        const saved = await store.get('document-maintenance-cursor.json');
+        const cursor = saved ? JSON.parse(new TextDecoder().decode(saved)).cursor : null;
+        return sweepDocuments(store, {
+          cursor,
+          now,
+          batchSize: Number(env.THREADSHARE_DOCUMENT_CLEANUP_BATCH_SIZE ?? 50),
+          onProgress: (nextCursor) =>
+            env.THREADSHARE_BUCKET.put(
+              'document-maintenance-cursor.json',
+              JSON.stringify({ cursor: nextCursor }),
+              { httpMetadata: { contentType: JSON_CONTENT_TYPE } },
+            ),
+        });
+      };
+      const runSiteSweep = async () => {
+        const saved = await store.get('site-maintenance-cursor.json');
+        const cursor = saved ? JSON.parse(new TextDecoder().decode(saved)).cursor : null;
+        return sweepSites(store, {
+          cursor,
+          now,
+          batchSize: Number(env.THREADSHARE_SITE_CLEANUP_BATCH_SIZE ?? 25),
+          onProgress: (nextCursor) =>
+            env.THREADSHARE_BUCKET.put(
+              'site-maintenance-cursor.json',
+              JSON.stringify({ cursor: nextCursor }),
+              { httpMetadata: { contentType: JSON_CONTENT_TYPE } },
+            ),
+        });
+      };
+      const outcomes = await Promise.allSettled([runDocSweep(), runSiteSweep()]);
+      const errors = outcomes
+        .filter((item): item is PromiseRejectedResult => item.status === 'rejected')
+        .map((item) => item.reason);
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, 'Scheduled maintenance failed');
     },
     async fetch(request, env): Promise<Response> {
       const url = new URL(request.url);

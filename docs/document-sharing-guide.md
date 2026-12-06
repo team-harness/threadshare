@@ -20,7 +20,7 @@ threadshare site read '<站点链接>' --page mobile.html --format json
 threadshare site revoke '<站点链接>' --token '<保存的 token>' --json
 ```
 
-发布后返回 `/site/<uuid>-<hash>/<entry>`，整套文件挂载在同一路径前缀下，支持原生 `<a href="other.html">` 相对跳转、子目录 `index.html` 解析、内容寻址 `blobs/<sha256>` 去重存储（最多 128 个静态文件、单文件 32 MiB、去重总计 64 MiB）、路径级 `sandbox allow-scripts` CSP 隔离及 `?format=agent` 拓扑与源码导出。
+发布后返回 `/site/<uuid>-<hash>/<entry>`，整套文件挂载在同一路径前缀下，支持原生 `<a href="other.html">` 相对跳转、子目录 `index.html` 解析、内容寻址 `blobs/<sha256>` 去重存储（最多 128 个静态文件、单文件 32 MiB、去重总计 64 MiB）、路径级 `sandbox allow-scripts` CSP 隔离、无脚本静态 Agent 提示与隔离式交接浮层，以及 `?format=agent`（含单次 1 MiB 分段 `offset` 续读指引）拓扑与源码导出。
 
 ## 分享与收集反馈
 
@@ -86,7 +86,7 @@ FC 原生 HTTP 网关会自动回显请求的 Origin，并与函数返回的响�
 4. 配置网关/WAF 的每 IP 上传和评论限速，以及 bucket 容量与费用告警。无登录追加接口不提供身份防冒用；进程内计数器不冒充分布式限流。
 5. 对 FC/网关确认二进制 PUT 及 ≥32 MiB 请求上限，避免中间网关在代码前截断。本地与模拟适配器验证不替代实际部署环境的容量与权限探针。
 
-存储布局：`documents/<id>/upload.json`、`markdown.txt` 或 `html.txt`、`assets/<sha256>`、`document.json`、`comments/<uuid>.json`。清理索引单独位于 `document-maintenance/<id>.json`，游标位于 `document-maintenance-cursor.json`。
+存储布局：文档位于 `documents/<id>/upload.json`、`finalized.json`、`markdown.txt` 或 `html.txt`、`assets/<sha256>`、`document.json`、`comments/<uuid>.json`，清理索引位于 `document-maintenance/<id>.json`（游标 `document-maintenance-cursor.json`）；多页静态站点独立位于 `sites/<id>/upload.json`、`finalized.json`、`blobs/<sha256>`、`site.json`、`revoked.json`，清理索引位于 `site-maintenance/<id>.json`（游标 `site-maintenance-cursor.json`），避免混合版本部署时旧版文档清理任务误删站点。
 
 草稿一小时后失效；最终 manifest 只在 Markdown 与全部图片上传完成后创建。过期时间从上传创建时刻计算，重试不延期。撤销首先创建永久 `revoked.json` 标记，所有正文、图片和评论读取都检查它；旧 publish 重试不能复活分享。
 

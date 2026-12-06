@@ -29,7 +29,7 @@ import {
 import staticAssets from "./static-assets";
 import { documentOssStore } from './document-oss-store';
 import { createDocumentService, sweepDocuments } from '../src/document-service.mjs';
-import { createSiteService } from '../src/site-service.mjs';
+import { createSiteService, sweepSites } from '../src/site-service.mjs';
 import { documentAgentResponse } from '../src/document-read.mjs';
 import { FLOWCHART_FRAME_CSP, FLOWCHART_FRAME_HTML } from '../document-viewer/frame-html.mjs';
 
@@ -385,12 +385,46 @@ export function createHandler({
         // FC timer is an invocation event, never an unauthenticated HTTP route.
         if (event.httpMethod || event.requestContext?.http || event.path || event.rawPath) return json(400, { error: 'Invalid timer event' }, false);
         const store = documentOssStore(environment, fetchImpl);
-        const saved = await store.get('document-maintenance-cursor.json');
-        const cursor = saved ? JSON.parse(new TextDecoder().decode(saved)).cursor : null;
-        const result = await sweepDocuments(store, { now, cursor,
-          batchSize: Number(environment.THREADSHARE_DOCUMENT_CLEANUP_BATCH_SIZE ?? 50),
-          onProgress: (cursor) => store.saveMaintenanceCursor(cursor), logger });
-        return json(200, result, false);
+        const runDocSweep = async () => {
+          const saved = await store.get('document-maintenance-cursor.json');
+          const cursor = saved ? JSON.parse(new TextDecoder().decode(saved)).cursor : null;
+          return sweepDocuments(store, {
+            now,
+            cursor,
+            batchSize: Number(environment.THREADSHARE_DOCUMENT_CLEANUP_BATCH_SIZE ?? 50),
+            onProgress: (nextCursor) => store.saveMaintenanceCursor(nextCursor, 'document-maintenance-cursor.json'),
+            logger,
+          });
+        };
+        const runSiteSweep = async () => {
+          const saved = await store.get('site-maintenance-cursor.json');
+          const cursor = saved ? JSON.parse(new TextDecoder().decode(saved)).cursor : null;
+          return sweepSites(store, {
+            now,
+            cursor,
+            batchSize: Number(environment.THREADSHARE_SITE_CLEANUP_BATCH_SIZE ?? 25),
+            onProgress: (nextCursor) => store.saveMaintenanceCursor(nextCursor, 'site-maintenance-cursor.json'),
+            logger,
+          });
+        };
+        const outcomes = await Promise.allSettled([runDocSweep(), runSiteSweep()]);
+        const errors = outcomes
+          .filter((item): item is PromiseRejectedResult => item.status === 'rejected')
+          .map((item) => item.reason);
+        if (errors.length === 1) throw errors[0];
+        if (errors.length > 1) throw new AggregateError(errors, 'Scheduled maintenance failed');
+        const docResult = (outcomes[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof sweepDocuments>>>).value;
+        const siteResult = (outcomes[1] as PromiseFulfilledResult<Awaited<ReturnType<typeof sweepSites>>>).value;
+        return json(
+          200,
+          {
+            cursor: docResult.cursor,
+            siteCursor: siteResult.cursor,
+            deleted: docResult.deleted + siteResult.deleted,
+            failed: docResult.failed + siteResult.failed,
+          },
+          false,
+        );
       }
       if (path.startsWith('/api/v1/sites') || path.startsWith('/site/')) {
         const maxSiteBytes =
@@ -407,9 +441,11 @@ export function createHandler({
         }
         const origin = publicUrl.origin;
         const requestHeaders = new Headers();
-        for (const name of ['content-type', 'content-length', 'authorization', 'origin', 'accept']) {
+        for (const name of ['content-type', 'content-length', 'authorization', 'origin']) {
           const value = header(event, name); if (value) requestHeaders.set(name, value);
         }
+        const mergedAccept = acceptHeader(event);
+        if (mergedAccept) requestHeaders.set('accept', mergedAccept);
         const body = event.body === undefined || ['GET', 'HEAD'].includes(method) ? undefined : Buffer.from(event.body, event.isBase64Encoded ? 'base64' : 'utf8');
         const request = new Request(`${origin}${path}${searchParams.size ? `?${searchParams}` : ''}`, { method, headers: requestHeaders, body });
         const service = createSiteService(documentOssStore(environment, fetchImpl), { now, logger });
@@ -448,9 +484,11 @@ export function createHandler({
         }
         const origin = publicUrl.origin;
         const requestHeaders = new Headers();
-        for (const name of ['content-type', 'content-length', 'authorization', 'origin', 'accept']) {
+        for (const name of ['content-type', 'content-length', 'authorization', 'origin']) {
           const value = header(event, name); if (value) requestHeaders.set(name, value);
         }
+        const docAccept = acceptHeader(event);
+        if (docAccept) requestHeaders.set('accept', docAccept);
         const body = event.body === undefined || ['GET', 'HEAD'].includes(method) ? undefined : Buffer.from(event.body, event.isBase64Encoded ? 'base64' : 'utf8');
         const request = new Request(`${origin}${path}${searchParams.size ? `?${searchParams}` : ''}`, { method, headers: requestHeaders, body });
         const service = createDocumentService(documentOssStore(environment, fetchImpl), { now, logger });

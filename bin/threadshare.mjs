@@ -893,9 +893,10 @@ async function main() {
       const { runSiteCommand } = await import("../src/site-command.mjs");
       const result = await runSiteCommand(positionals[1], positionals[2], {
         suppliedOptions: Object.keys(options),
-        url: options.url ?? process.env.THREADSHARE_URL ?? DEFAULT_THREADSHARE_URL,
+        url: options.url ?? process.env.THREADSHARE_URL,
         entry: options.entry,
         page: options.page,
+        offset: options.offset,
         dryRun: options["dry-run"] === true,
         expiresInSeconds: parseExpiresDuration(options.expires, command),
         revoke: options.revoke === true,
