@@ -94,6 +94,12 @@ test("routes negotiated Viewer documents through the Worker before static assets
   const deniedHtml = await server.fetch(`/html/${ID}-deadbeef/share.html`, { method: "POST" });
   assert.equal(deniedHtml.status, 405);
 
+  const missingSite = await server.fetch(`/site/${ID}-deadbeef/index.html`);
+  assert.equal(missingSite.status, 404);
+  assert.match(missingSite.headers.get("content-type") ?? "", /^text\/plain\b/);
+  const deniedSite = await server.fetch(`/site/${ID}-deadbeef/index.html`, { method: "POST" });
+  assert.equal(deniedSite.status, 405);
+
   const builtHtml = await readFile(path.join(root, "dist", "index.html"), "utf8");
   const assetPath = /(?:src|href)="(\/assets\/[^"]+)"/u.exec(builtHtml)?.[1];
   assert.ok(assetPath, "the production build must reference a hashed static asset");

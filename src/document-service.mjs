@@ -237,10 +237,16 @@ export function createDocumentService(
   async function draft(id, request) {
     if (await store.get(keyFor(id, "revoked.json"))) return missing();
     const upload = await readJson(keyFor(id, "upload.json"));
-    if (!upload || !(await authorize(request, upload.uploadTokenSha256)))
+    if (!upload || upload.kind === "site" || !(await authorize(request, upload.uploadTokenSha256)))
       return missing();
     check(
       now() < Date.parse(upload.uploadExpiresAt),
+      "Upload expired; create a new upload",
+      410,
+    );
+    const finalized = await readJson(keyFor(id, "finalized.json"));
+    check(
+      !finalized || finalized.state === "published",
       "Upload expired; create a new upload",
       410,
     );
@@ -486,6 +492,20 @@ export function createDocumentService(
               "Images are not fully uploaded",
               409,
             );
+        const finalizedAt = new Date(now()).toISOString();
+        const claimed = await store.create(
+          keyFor(id, "finalized.json"),
+          JSON.stringify({ state: "published", at: finalizedAt }),
+          JSON_TYPE,
+        );
+        const finalized = claimed
+          ? { state: "published", at: finalizedAt }
+          : await readJson(keyFor(id, "finalized.json"));
+        check(
+          finalized?.state === "published",
+          "Upload expired; create a new upload",
+          410,
+        );
         const revision = await sha256(
           JSON.stringify(
             isHtml
@@ -524,12 +544,28 @@ export function createDocumentService(
               textVersion: ANCHOR_VERSION,
               assets: upload.assets,
             };
-        await store.create(
-          keyFor(id, "document.json"),
+        const docKey = keyFor(id, "document.json");
+        const existingDoc = await readJson(docKey);
+        const publishedAt = Date.parse(finalized.at);
+        if (!existingDoc) {
+          check(
+            Number.isFinite(publishedAt) && now() < publishedAt + 300000,
+            "Document publication timed out; create a new upload",
+            408,
+          );
+        }
+        const created = await store.create(
+          docKey,
           JSON.stringify(doc),
           JSON_TYPE,
         );
-        await rejectLateWrite(id, keyFor(id, "document.json"));
+        if (created) {
+          if (!Number.isFinite(publishedAt) || now() >= publishedAt + 300000) {
+            await store.delete(docKey);
+            check(false, "Document publication timed out; create a new upload", 408);
+          }
+          await rejectLateWrite(id, docKey);
+        }
         await available(id); // A concurrent revoke dominates publication, permanently.
         return reply(201, {
           id,
@@ -543,7 +579,7 @@ export function createDocumentService(
       }
       if (request.method === "DELETE" && tail === "") {
         const upload = await readJson(keyFor(id, "upload.json"));
-        if (!upload || !(await authorize(request, upload.revokeTokenSha256)))
+        if (!upload || upload.kind === "site" || !(await authorize(request, upload.revokeTokenSha256)))
           return missing();
         await store.create(
           keyFor(id, "revoked.json"),
@@ -720,33 +756,70 @@ export async function sweepDocuments(
     const id = /^document-maintenance\/([0-9a-f-]+)\.json$/.exec(entry)?.[1];
     if (!UUID.test(id ?? "")) return;
     const key = keyFor(id, "upload.json");
+    const finalizedKey = keyFor(id, "finalized.json");
+    const revokedKey = keyFor(id, "revoked.json");
+    const docKey = keyFor(id, "document.json");
     const prefix = keyFor(id, "");
     const upload = decode(await store.get(key));
-    if (!upload) return;
-    const doc = decode(await store.get(`${prefix}document.json`));
-    const expired = doc
-      ? doc.expiresAt && Date.parse(doc.expiresAt) <= now()
-      : Date.parse(upload.uploadExpiresAt) <= now();
-    if (!expired && !(await store.get(`${prefix}revoked.json`))) return;
+    if (!upload || upload.kind === "site") return;
+    let shouldCleanup = (await store.get(revokedKey)) !== null;
+    if (!shouldCleanup) {
+      let doc = decode(await store.get(docKey));
+      if (doc) {
+        shouldCleanup = Boolean(
+          doc.expiresAt && Date.parse(doc.expiresAt) <= now(),
+        );
+      } else {
+        if (Date.parse(upload.uploadExpiresAt) > now()) return;
+        const abandoned = await store.create(
+          finalizedKey,
+          JSON.stringify({
+            state: "abandoned",
+            at: new Date(now()).toISOString(),
+          }),
+          JSON_TYPE,
+        );
+        if (abandoned) {
+          shouldCleanup = true;
+        } else {
+          const checkStartedAt = now();
+          const finalized = decode(await store.get(finalizedKey));
+          doc = decode(await store.get(docKey));
+          if (doc) {
+            shouldCleanup = Boolean(
+              doc.expiresAt && Date.parse(doc.expiresAt) <= now(),
+            );
+          } else if (finalized?.state === "abandoned") {
+            shouldCleanup = true;
+          } else {
+            const publishedAt = Date.parse(finalized?.at ?? "");
+            shouldCleanup =
+              Number.isFinite(publishedAt) &&
+              publishedAt + 3600000 <= checkStartedAt;
+          }
+        }
+      }
+    }
+    if (!shouldCleanup) return;
     await store.create(
-      `${prefix}revoked.json`,
+      revokedKey,
       JSON.stringify({ revokedAt: new Date(now()).toISOString() }),
       JSON_TYPE,
     );
-    const garbage = await store.list(prefix, null, Math.max(2, 100 - deleted));
+    const garbage = await store.list(prefix, null, Math.max(3, 100 - deleted));
     for (const object of garbage.keys) {
-      if (object === key || object === `${prefix}revoked.json`) continue;
+      if (object === key || object === revokedKey || object === finalizedKey)
+        continue;
       if (deleted < 100) {
         await store.delete(object);
         deleted++;
       }
     }
-    const tombstone = decode(await store.get(`${prefix}revoked.json`));
+    const tombstone = decode(await store.get(revokedKey));
     if (
       !garbage.cursor &&
       garbage.keys.every(
-        (key) =>
-          key === `${prefix}revoked.json` || key === `${prefix}upload.json`,
+        (k) => k === revokedKey || k === key || k === finalizedKey,
       ) &&
       Date.parse(tombstone.revokedAt) + 86400000 <= now()
     ) {

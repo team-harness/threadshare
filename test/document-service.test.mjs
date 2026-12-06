@@ -758,3 +758,74 @@ test("cross-origin browser writes and incomplete publish are refused", async () 
     409,
   );
 });
+
+test("retrying document POST /publish 6+ minutes after publication stays idempotent and preserves document", async () => {
+  let clock = Date.parse("2026-12-06T00:00:00.000Z");
+  const store = memoryStore();
+  const service = createDocumentService(store, { now: () => clock });
+  const upload = await (
+    await service(
+      new Request("https://test.local/api/v1/documents/uploads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Permanent Doc",
+          markdown: { sha256: await sha256(md), bytes: Buffer.byteLength(md) },
+          assets: [],
+        }),
+      }),
+    )
+  ).json();
+
+  assert.equal(
+    (
+      await service(
+        new Request(
+          `https://test.local/api/v1/documents/${upload.id}/uploads/markdown`,
+          {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${upload.uploadToken}`,
+              "content-type": "text/markdown; charset=utf-8",
+            },
+            body: md,
+          },
+        ),
+      )
+    ).status,
+    204,
+  );
+
+  const pub1 = await service(
+    new Request(`https://test.local/api/v1/documents/${upload.id}/publish`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${upload.uploadToken}` },
+    }),
+  );
+  assert.equal(pub1.status, 201);
+  assert.equal(
+    (
+      await service(
+        new Request(`https://test.local/api/v1/documents/${upload.id}`),
+      )
+    ).status,
+    200,
+  );
+
+  clock += 6 * 60_000;
+  const pub2 = await service(
+    new Request(`https://test.local/api/v1/documents/${upload.id}/publish`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${upload.uploadToken}` },
+    }),
+  );
+  assert.equal(pub2.status, 201);
+  assert.equal(
+    (
+      await service(
+        new Request(`https://test.local/api/v1/documents/${upload.id}`),
+      )
+    ).status,
+    200,
+  );
+});

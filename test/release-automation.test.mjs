@@ -95,6 +95,7 @@ const expectedPackageFiles = [
   "schema/threadshare-memory-runner-execution-plan.v1.schema.json",
   "schema/threadshare-memory-search-request.v1.schema.json",
   "schema/threadshare-memory-skill-candidate.v1.schema.json",
+  "schema/threadshare-site.v1.schema.json",
   "skills/threadshare/SKILL.md",
   "skills/threadshare/agents/openai.yaml",
   "src/agent-transcript.mjs",
@@ -150,6 +151,8 @@ const expectedPackageFiles = [
   "src/share-preflight.mjs",
   "src/share-read.mjs",
   "src/share-url.mjs",
+  "src/site-command.mjs",
+  "src/site-model.mjs",
   "src/turn-analysis.mjs",
 ];
 const integrity = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";

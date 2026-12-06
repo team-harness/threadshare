@@ -887,6 +887,49 @@ async function main() {
     }
     return;
   }
+  if (command === "site") {
+    validateCommandInvocation(command, positionals, options);
+    try {
+      const { runSiteCommand } = await import("../src/site-command.mjs");
+      const result = await runSiteCommand(positionals[1], positionals[2], {
+        suppliedOptions: Object.keys(options),
+        url: options.url ?? process.env.THREADSHARE_URL,
+        entry: options.entry,
+        page: options.page,
+        offset: options.offset,
+        dryRun: options["dry-run"] === true,
+        expiresInSeconds: parseExpiresDuration(options.expires, command),
+        revoke: options.revoke === true,
+        json: options.json === true,
+        format: options.format,
+        token: options.token,
+      });
+      process.stdout.write(
+        `${
+          result.json
+            ? JSON.stringify(result.value)
+            : typeof result.value === "string"
+              ? result.value.replace(/\n$/, "")
+              : result.value.url
+                ? `${result.value.url}${result.value.revokeToken ? `\nSave revoke token privately: ${result.value.revokeToken}` : ""}`
+                : JSON.stringify(result.value)
+        }\n`,
+      );
+    } catch (error) {
+      if (error.code?.startsWith("TS_")) throw error;
+      throw cliDiagnostic(
+        "TS_OPERATION_FAILED",
+        error.status
+          ? error.message
+          : "Unable to complete static site operation. Check the directory, files, and server connection.",
+        {
+          command,
+          next: "Run `threadshare site --help`; use share --dry-run before uploading.",
+        },
+      );
+    }
+    return;
+  }
   if (command === "sessions") {
     validateCommandInvocation(command, positionals, options);
     const provider = positionals[1];

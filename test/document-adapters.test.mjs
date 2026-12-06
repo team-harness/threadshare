@@ -570,3 +570,192 @@ test("cleanup checkpoints each entry and skips corrupt metadata without starving
   assert.equal(resumed.cursor, null);
   assert.equal(resumed.failed, 0);
 });
+
+test("Worker and FC negotiate multi-valued Accept headers identically on /site/* and sweep both document and site queues on schedule", async () => {
+  const html = "<!doctype html><html><head><title>Parity</title></head><body><h1>Site</h1></body></html>";
+  const digest = await sha256(html);
+
+  // 1) Cloudflare Worker multi-Accept + scheduled dual-queue cleanup
+  {
+    let time = Date.parse("2026-12-06T00:00:00.000Z");
+    const store = memoryStore();
+    const bucket = {
+      ...r2(store),
+      async put(key, value, options) {
+        if (options?.onlyIf?.etagDoesNotMatch === "*") {
+          return (await store.create(key, value)) ? { key } : null;
+        }
+        store.data.set(
+          key,
+          typeof value === "string" ? new TextEncoder().encode(value) : value,
+        );
+        return { key };
+      },
+    };
+    const worker = createWorker({ now: () => time });
+    const workerEnv = {
+      THREADSHARE_BUCKET: bucket,
+      ASSETS: { fetch: async () => new Response("<html>viewer</html>") },
+    };
+    const up = await (
+      await worker.fetch(
+        new Request("https://test.local/api/v1/sites/uploads", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            title: "Worker Site",
+            entry: "index.html",
+            files: [
+              {
+                path: "index.html",
+                sha256: digest,
+                bytes: Buffer.byteLength(html),
+                contentType: "text/html; charset=utf-8",
+              },
+            ],
+            expiresInSeconds: 60,
+          }),
+        }),
+        workerEnv,
+      )
+    ).json();
+    await worker.fetch(
+      new Request(
+        `https://test.local/api/v1/sites/${up.id}/uploads/blobs/${digest}`,
+        {
+          method: "PUT",
+          headers: {
+            authorization: `Bearer ${up.uploadToken}`,
+            "content-type": "text/html; charset=utf-8",
+          },
+          body: html,
+        },
+      ),
+      workerEnv,
+    );
+    const pub = await (
+      await worker.fetch(
+        new Request(`https://test.local/api/v1/sites/${up.id}/publish`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${up.uploadToken}` },
+        }),
+        workerEnv,
+      )
+    ).json();
+
+    const headers = new Headers();
+    headers.append("Accept", "text/html;q=0.7");
+    headers.append("Accept", "text/markdown;q=0.8");
+    const negotiated = await worker.fetch(
+      new Request(`https://test.local${pub.path}`, { headers }),
+      workerEnv,
+    );
+    assert.equal(negotiated.status, 200);
+    assert.equal(
+      negotiated.headers.get("content-type"),
+      "text/markdown; charset=utf-8",
+    );
+    assert.match(await negotiated.text(), /# Shared static site/);
+
+    time += 61_000;
+    await worker.scheduled({}, workerEnv);
+    assert.equal(await store.get(`sites/${up.id}/site.json`), null);
+    assert.notEqual(await store.get(`sites/${up.id}/revoked.json`), null);
+  }
+
+  // 2) Alibaba Cloud FC multi-valued / split-case Accept + timer dual-queue cleanup
+  {
+    let time = Date.parse("2026-12-06T00:00:00.000Z");
+    const store = memoryStore();
+    const baseOss = ossFetch(store);
+    const fcFetch = async (url, options) => {
+      const target = new URL(url);
+      const key = decodeURIComponent(target.pathname.slice(1));
+      if (
+        options.method === "PUT" &&
+        options.headers["x-oss-forbid-overwrite"] !== "true"
+      ) {
+        store.data.set(
+          key,
+          typeof options.body === "string"
+            ? new TextEncoder().encode(options.body)
+            : options.body,
+        );
+        return new Response(null, { status: 200 });
+      }
+      return baseOss(url, options);
+    };
+    const handler = createHandler({
+      environment: env,
+      fetchImpl: fcFetch,
+      now: () => time,
+    });
+
+    const upRes = await handler({
+      httpMethod: "POST",
+      rawPath: "/api/v1/sites/uploads",
+      headers: { host: "test.local", "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "FC Site",
+        entry: "index.html",
+        files: [
+          {
+            path: "index.html",
+            sha256: digest,
+            bytes: Buffer.byteLength(html),
+            contentType: "text/html; charset=utf-8",
+          },
+        ],
+        expiresInSeconds: 60,
+      }),
+    });
+    assert.equal(upRes.statusCode, 201);
+    const up = JSON.parse(upRes.body);
+    await handler({
+      httpMethod: "PUT",
+      rawPath: `/api/v1/sites/${up.id}/uploads/blobs/${digest}`,
+      headers: {
+        host: "test.local",
+        authorization: `Bearer ${up.uploadToken}`,
+        "content-type": "text/html; charset=utf-8",
+      },
+      body: Buffer.from(html).toString("base64"),
+      isBase64Encoded: true,
+    });
+    const pubRes = await handler({
+      httpMethod: "POST",
+      rawPath: `/api/v1/sites/${up.id}/publish`,
+      headers: {
+        host: "test.local",
+        authorization: `Bearer ${up.uploadToken}`,
+      },
+    });
+    assert.equal(pubRes.statusCode, 201);
+    const pub = JSON.parse(pubRes.body);
+
+    // Split-case / array Accept headers where markdown preference is in the second header
+    const negotiated = await handler({
+      httpMethod: "GET",
+      rawPath: pub.path,
+      headers: {
+        host: "test.local",
+        Accept: ["text/html;q=0.7"],
+        accept: ["text/markdown;q=0.8"],
+      },
+    });
+    assert.equal(negotiated.statusCode, 200);
+    assert.equal(
+      negotiated.headers["content-type"],
+      "text/markdown; charset=utf-8",
+    );
+    assert.match(negotiated.body.toString("utf8"), /# Shared static site/);
+
+    time += 61_000;
+    const cleanupRes = await handler({
+      triggerName: "threadshare-document-cleanup",
+    });
+    assert.equal(cleanupRes.statusCode, 200);
+    assert.equal(await store.get(`sites/${up.id}/site.json`), null);
+    assert.notEqual(await store.get(`sites/${up.id}/revoked.json`), null);
+  }
+});

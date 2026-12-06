@@ -1,0 +1,376 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { prepareSite } from "../src/site-command.mjs";
+import { createSiteService } from "../src/site-service.mjs";
+import { SITE_AGENT_PAGE_SLICE_BYTES } from "../src/site-model.mjs";
+import { memoryStore } from "./helpers/document-store.mjs";
+
+const rawExec = promisify(execFile);
+const exec = (file, args, opts = {}) =>
+  rawExec(file, args, { maxBuffer: 8 * 1024 * 1024, ...opts });
+const png = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9S8AAAAASUVORK5CYII=",
+  "base64",
+);
+
+test("CLI shares, reads, navigates, and revokes a multi-page MAIForce-style prototype site", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "site-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(path.join(dir, "assets"));
+  await mkdir(path.join(dir, "sub"));
+  await mkdir(path.join(dir, ".history"));
+  await writeFile(path.join(dir, ".history/ignored.html"), "<h1>Ignored</h1>");
+  await writeFile(
+    path.join(dir, "sub/index.htm"),
+    "<!doctype html><title>Sub Guide</title><h1>Sub</h1>",
+  );
+  await writeFile(
+    path.join(dir, "design.json"),
+    JSON.stringify({
+      version: 1,
+      title: "MAIForce Prototype",
+      kind: "prototype",
+      artboards: [
+        { id: "desktop", title: "Desktop", file: "desktop.html", width: 1440 },
+        { id: "mobile", title: "Mobile", file: "mobile.html", width: 390 },
+      ],
+    }),
+  );
+  await writeFile(path.join(dir, "tweaks.css"), ":root { --accent: #d97757; }");
+  await writeFile(path.join(dir, "assets/hero.png"), png);
+  const manyStylesheets = Array.from(
+    { length: 70 },
+    (_, i) => `<link rel="stylesheet" href="tweaks.css?v=${i}">`,
+  ).join("");
+  await writeFile(
+    path.join(dir, "desktop.html"),
+    `<!doctype html><html><head><title>Desktop Flow</title>${manyStylesheets}</head><body><script>const decoy = '<a href="script-only.html">x</a>';</script><a href="mobile.html">Switch Mobile</a><a href="missing.html">Draft</a><img src="assets/hero.png"></body></html>`,
+  );
+  await writeFile(
+    path.join(dir, "mobile.html"),
+    '<!doctype html><html><head><title>Mobile Flow</title><link rel="stylesheet" href="tweaks.css"></head><body><button data-dc-nav="desktop.html">Back Desktop</button></body></html>',
+  );
+
+  const service = createSiteService(memoryStore());
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const response = await service(
+      new Request(`http://127.0.0.1:${server.address().port}${req.url}`, {
+        method: req.method,
+        headers: req.headers,
+        ...(!["GET", "HEAD"].includes(req.method)
+          ? { body: Buffer.concat(chunks) }
+          : {}),
+      }),
+    );
+    res.writeHead(response.status, Object.fromEntries(response.headers));
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const cliJson = async (...args) =>
+    JSON.parse(
+      (await exec(process.execPath, ["bin/threadshare.mjs", "site", ...args]))
+        .stdout,
+    );
+
+  // 70 <link rel="stylesheet"> tags and <script> decoy strings must neither mask missing.html nor report script-only.html
+  const dry = await cliJson("share", dir, "--dry-run", "--json", "--url", base);
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.valid, true);
+  assert.equal(dry.entry, "desktop.html");
+  assert.equal(dry.fileCount, 6);
+  assert.equal(dry.htmlCount, 3);
+  assert.equal(dry.brokenLinkCount, 1);
+  assert.deepEqual(dry.brokenLinks, [{ from: "desktop.html", target: "missing.html" }]);
+  assert.equal(dry.truncatedLinkPageCount, 0);
+
+  const shared = await cliJson(
+    "share",
+    dir,
+    "--revoke",
+    "--expires",
+    "7d",
+    "--json",
+    "--url",
+    base,
+  );
+  const prefix = `${base}/site/${shared.id}-${shared.revision.slice(0, 8)}`;
+  const expectedUrl = `${prefix}/desktop.html`;
+  assert.equal(shared.url, expectedUrl);
+  assert.equal(shared.entry, "desktop.html");
+  assert.equal(shared.fileCount, 6);
+  assert.equal(shared.revokeToken.length, 43);
+  assert.ok(shared.expiresAt);
+
+  // Follow relative link from desktop.html -> mobile.html
+  const desktopRes = await fetch(shared.url);
+  assert.equal(desktopRes.status, 200);
+  const mobileUrl = new URL("mobile.html", shared.url).href;
+  const mobileRes = await fetch(mobileUrl);
+  assert.equal(mobileRes.status, 200);
+  assert.match(await mobileRes.text(), /Back Desktop/);
+
+  // Read manifest and specific page via CLI
+  const manifest = await cliJson("read", shared.url, "--format", "json");
+  assert.equal(manifest.format, "threadshare-site@v1");
+  assert.equal(manifest.entry, "desktop.html");
+  const mobilePage = await cliJson(
+    "read",
+    shared.url,
+    "--page",
+    "mobile.html",
+    "--format",
+    "json",
+  );
+  assert.equal(mobilePage.page, "mobile.html");
+  assert.match(mobilePage.content, /Mobile Flow/);
+
+  // URL ?page= parameter is honored by CLI, and explicit --page takes precedence over URL ?page=
+  const queryPageOut = (
+    await exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "read",
+      `${prefix}/?format=agent&page=mobile.html`,
+    ])
+  ).stdout;
+  assert.match(queryPageOut, /## Page \("mobile\.html", JSON-quoted\)/);
+
+  const overridePageOut = (
+    await exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "read",
+      `${prefix}/?format=agent&page=mobile.html`,
+      "--page",
+      "desktop.html",
+    ])
+  ).stdout;
+  assert.match(overridePageOut, /## Page \("desktop\.html", JSON-quoted\)/);
+
+  // Directory URLs with index.htm work identically in CLI read (with and without trailing slash)
+  const subSlashUrl = new URL("sub/", shared.url).href;
+  const subNoSlashUrl = new URL("sub", shared.url).href;
+  const subSlashOut = (
+    await exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "read",
+      subSlashUrl,
+    ])
+  ).stdout;
+  const subNoSlashOut = (
+    await exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "read",
+      subNoSlashUrl,
+    ])
+  ).stdout;
+  assert.match(subSlashOut, /## Page \("sub\/index\.htm", JSON-quoted\)/);
+  assert.match(subNoSlashOut, /## Page \("sub\/index\.htm", JSON-quoted\)/);
+
+  // Security: explicit --url mismatch on revoke MUST fail closed BEFORE sending Bearer token to untrusted host
+  let untrustedRequests = 0;
+  const untrustedServer = createServer((_req, res) => {
+    untrustedRequests += 1;
+    res.writeHead(204);
+    res.end();
+  });
+  await new Promise((resolve) =>
+    untrustedServer.listen(0, "127.0.0.1", resolve),
+  );
+  t.after(() => {
+    untrustedServer.closeAllConnections();
+    untrustedServer.close();
+  });
+  const untrustedUrl = `http://127.0.0.1:${untrustedServer.address().port}/site/${shared.id}-${shared.revision.slice(0, 8)}/desktop.html`;
+
+  await assert.rejects(
+    exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "revoke",
+      untrustedUrl,
+      "--token",
+      shared.revokeToken,
+      "--url",
+      base,
+      "--json",
+    ]),
+    (err) => {
+      assert.match(err.stderr, /TS_SHARE_URL_INVALID/);
+      return true;
+    },
+  );
+  assert.equal(untrustedRequests, 0, "must never send revoke token to mismatched origin");
+
+  // Bare UUID with explicit --url works cleanly; first verify site is still alive, then revoke via bare UUID + --url
+  assert.equal((await fetch(shared.url)).status, 200);
+  const revoked = await cliJson(
+    "revoke",
+    shared.id,
+    "--token",
+    shared.revokeToken,
+    "--url",
+    base,
+    "--json",
+  );
+  assert.equal(revoked.revoked, true);
+  assert.equal((await fetch(shared.url)).status, 404);
+  assert.equal((await fetch(mobileUrl)).status, 404);
+});
+
+test("CLI root URL resolution matches HTTP Human & Agent views when both index.html and explicit --entry exist, and supports --offset continuation", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "site-root-parity-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(
+    path.join(dir, "index.html"),
+    "<!doctype html><title>Directory Root</title><h1>Index</h1>",
+  );
+  const largeStart = `<!doctype html><title>Custom Start</title><p>${"x".repeat(SITE_AGENT_PAGE_SLICE_BYTES + 2048)}</p>`;
+  await writeFile(path.join(dir, "start.html"), largeStart);
+
+  const service = createSiteService(memoryStore());
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const response = await service(
+      new Request(`http://127.0.0.1:${server.address().port}${req.url}`, {
+        method: req.method,
+        headers: req.headers,
+        ...(!["GET", "HEAD"].includes(req.method)
+          ? { body: Buffer.concat(chunks) }
+          : {}),
+      }),
+    );
+    res.writeHead(response.status, Object.fromEntries(response.headers));
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const shared = JSON.parse(
+    (
+      await exec(process.execPath, [
+        "bin/threadshare.mjs",
+        "site",
+        "share",
+        dir,
+        "--entry",
+        "start.html",
+        "--json",
+        "--url",
+        base,
+      ])
+    ).stdout,
+  );
+  const prefix = `${base}/site/${shared.id}-${shared.revision.slice(0, 8)}`;
+  assert.equal(shared.url, `${prefix}/start.html`);
+
+  // Root URLs (/site/<id>-<rev8> and /site/<id>-<rev8>/) resolve to index.html in CLI, matching HTTP
+  const cliBareRoot = (
+    await exec(process.execPath, ["bin/threadshare.mjs", "site", "read", prefix])
+  ).stdout;
+  const cliSlashRoot = (
+    await exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "read",
+      `${prefix}/`,
+    ])
+  ).stdout;
+  assert.match(cliBareRoot, /## Page \("index\.html", JSON-quoted\)/);
+  assert.match(cliSlashRoot, /## Page \("index\.html", JSON-quoted\)/);
+
+  // Bare UUID without URL path resolves to declared entry (start.html) and emits continuation offset
+  const cliByUuid = (
+    await exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "read",
+      shared.id,
+      "--url",
+      base,
+    ])
+  ).stdout;
+  assert.match(
+    cliByUuid,
+    /## Page \("start\.html", JSON-quoted, bytes 0\.\.1048576 of \d+; incomplete\)/,
+  );
+  const contUrl = /^Continuation: (http:\/\/127\.0\.0\.1:\d+\/site\/[^\s]+)$/m.exec(
+    cliByUuid,
+  )?.[1];
+  assert.ok(contUrl);
+
+  // Passing the Continuation URL directly to `threadshare site read` reads the remaining slice
+  const cliContinued = (
+    await exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "read",
+      contUrl,
+    ])
+  ).stdout;
+  assert.match(cliContinued, /; complete\)/);
+
+  // Switching to a shorter page via --page on a continuation URL resets offset to 0 unless --offset is explicit
+  const switchedPageOut = (
+    await exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "read",
+      contUrl,
+      "--page",
+      "index.html",
+    ])
+  ).stdout;
+  assert.match(switchedPageOut, /## Page \("index\.html", JSON-quoted\)/);
+  assert.ok(switchedPageOut.includes("Directory Root"));
+
+  const switchedPageWithOffset = JSON.parse(
+    (
+      await exec(process.execPath, [
+        "bin/threadshare.mjs",
+        "site",
+        "read",
+        contUrl,
+        "--page",
+        "index.html",
+        "--offset",
+        "4",
+        "--format",
+        "json",
+      ])
+    ).stdout,
+  );
+  assert.equal(switchedPageWithOffset.page, "index.html");
+  assert.equal(switchedPageWithOffset.startByte, 4);
+});
+
+test("prepareSite rejects symlinks and unsupported file extensions", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "site-safety-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(path.join(dir, "index.html"), "<h1>Safe</h1>");
+  await symlink(path.join(dir, "index.html"), path.join(dir, "alias.html"));
+  await assert.rejects(prepareSite(dir), /Symlinks are not supported/);
+  await rm(path.join(dir, "alias.html"));
+  await writeFile(path.join(dir, "payload.exe"), "MZ");
+  await assert.rejects(prepareSite(dir), /Unsupported static site file extension/);
+});

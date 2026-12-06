@@ -56,10 +56,13 @@ export function documentOssStore(
       )[entity];
     });
   return {
-    async saveMaintenanceCursor(cursor: string | null) {
+    async saveMaintenanceCursor(
+      cursor: string | null,
+      cursorKey = "document-maintenance-cursor.json",
+    ) {
       const response = await request(
         "PUT",
-        "document-maintenance-cursor.json",
+        cursorKey,
         JSON.stringify({ cursor }),
         "application/json",
         "",
