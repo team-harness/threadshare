@@ -3,7 +3,13 @@ import {
   DIGEST,
   SITE_AGENT_EXPORT_LIMIT,
   SITE_AGENT_PAGE_SLICE_BYTES,
+  SITE_BUNDLE_CONTENT_TYPE,
+  SITE_BUNDLE_GZIP_CONTENT_TYPE,
+  SITE_BUNDLE_MAX_RAW_BYTES,
+  SITE_LIMITS,
+  SITE_MAX_REUSE_SITES,
   SITE_RENDERER,
+  SITE_REUSE_HEADER,
   UUID,
   check,
   collectSiteAgentMetadata,
@@ -17,13 +23,110 @@ import {
   resolveSiteTargetFile,
   sha256,
   siteEntryPath,
-  siteHtmlCsp,
   sitePrefix,
   validateSiteFilesDeclaration,
   verifySitePayloadBytes,
 } from "./site-model.mjs";
 
+const SITE_BUNDLE_MAGIC = new Uint8Array([0x54, 0x53, 0x42, 0x31]);
+
+function siteHtmlCsp(origin, prefix) {
+  const s = `${origin}${prefix}/`;
+  return `sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: ${s}; style-src 'unsafe-inline' data: blob: ${s}; img-src data: blob: ${s}; font-src data: blob: ${s}; media-src data: blob: ${s}; connect-src ${s}; frame-src 'self' blob: data: ${s}; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'`;
+}
+
+function decodeSiteBlobBundle(
+  input,
+  maxRawBytes = SITE_BUNDLE_MAX_RAW_BYTES,
+  maxEntries = SITE_LIMITS.files,
+) {
+  const entryCap = Math.max(1, Math.min(SITE_LIMITS.files, maxEntries));
+  const data = input instanceof Uint8Array ? input : new Uint8Array(input);
+  check(data.byteLength >= 8, "Malformed site blob bundle");
+  check(data.byteLength <= maxRawBytes, "Site blob bundle exceeds size limit", 413);
+  for (let i = 0; i < 4; i++) {
+    check(data[i] === SITE_BUNDLE_MAGIC[i], "Invalid site blob bundle magic");
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const count = view.getUint32(4, false);
+  check(
+    count >= 1 && count <= entryCap,
+    `Site blob bundle must contain 1–${entryCap} blobs`,
+  );
+  const entries = [];
+  const seen = new Set();
+  let offset = 8;
+  for (let i = 0; i < count; i++) {
+    check(offset + 36 <= data.byteLength, "Truncated site blob bundle header");
+    let digest = "";
+    for (let k = 0; k < 32; k++) {
+      digest += data[offset + k].toString(16).padStart(2, "0");
+    }
+    check(!seen.has(digest), "Duplicate blob digest in site bundle");
+    seen.add(digest);
+    const len = view.getUint32(offset + 32, false);
+    check(
+      len >= 1 && len <= SITE_LIMITS.file,
+      "Invalid blob size in site bundle",
+      len > SITE_LIMITS.file ? 413 : 400,
+    );
+    check(
+      offset + 36 + len <= data.byteLength,
+      "Truncated site blob bundle payload",
+    );
+    entries.push({
+      sha256: digest,
+      bytes: data.subarray(offset + 36, offset + 36 + len),
+    });
+    offset += 36 + len;
+  }
+  check(offset === data.byteLength, "Trailing bytes in site blob bundle");
+  return entries;
+}
+
+async function decompressGzipBounded(input, maxBytes = SITE_BUNDLE_MAX_RAW_BYTES) {
+  const compressed = input instanceof Uint8Array ? input : new Uint8Array(input);
+  check(compressed.byteLength > 0, "Empty gzip site bundle");
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  const writeTask = writer
+    .write(compressed)
+    .then(() => writer.close())
+    .catch(() => {});
+  const chunks = [];
+  const reader = ds.readable.getReader();
+  let total = 0;
+  try {
+    for (;;) {
+      let step;
+      try {
+        step = await reader.read();
+      } catch {
+        check(false, "Invalid gzip site bundle", 400);
+      }
+      if (step.done) break;
+      total += step.value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        check(false, "Decompressed site bundle exceeds size limit", 413);
+      }
+      chunks.push(step.value);
+    }
+  } finally {
+    reader.releaseLock();
+    await writeTask;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 const JSON_TYPE = "application/json; charset=utf-8";
+const SITE_DECLARATION_JSON_LIMIT = 1024 * 1024;
 const PUBLISH_COMPLETION_WINDOW_MS = 300_000;
 const STALE_PUBLISH_RECOVERY_MS = 3_600_000;
 const BASE_HEADERS = {
@@ -329,10 +432,20 @@ async function jsonBody(request, limit = 262144) {
   }
 }
 
+const CASE_INSENSITIVE_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 function validateSiteDeclaration(value) {
   exactKeys(
     value,
-    ["title", "entry", "files", "expiresInSeconds", "revokeTokenSha256"],
+    [
+      "title",
+      "entry",
+      "files",
+      "expiresInSeconds",
+      "revokeTokenSha256",
+      "reuseFromSiteIds",
+    ],
     ["title", "entry", "files"],
   );
   check(
@@ -357,7 +470,71 @@ function validateSiteDeclaration(value) {
       "Invalid revoke digest",
     );
   }
+  if (value.reuseFromSiteIds !== undefined) {
+    check(
+      Array.isArray(value.reuseFromSiteIds) &&
+        value.reuseFromSiteIds.length <= SITE_MAX_REUSE_SITES &&
+        value.reuseFromSiteIds.every(
+          (item) => typeof item === "string" && CASE_INSENSITIVE_UUID.test(item),
+        ),
+      `reuseFromSiteIds must be an array of at most ${SITE_MAX_REUSE_SITES} site UUIDs`,
+    );
+  }
   return value;
+}
+
+function parseReuseSiteIds(request, declaration) {
+  const seen = new Set();
+  const addId = (raw) => {
+    check(
+      typeof raw === "string" && CASE_INSENSITIVE_UUID.test(raw),
+      "Invalid reuse site UUID",
+    );
+    seen.add(raw.toLowerCase());
+  };
+  const headerRaw = request.headers.get(SITE_REUSE_HEADER);
+  if (headerRaw !== null && headerRaw.trim() !== "") {
+    const tokens = headerRaw
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    check(
+      tokens.length <= SITE_MAX_REUSE_SITES,
+      `At most ${SITE_MAX_REUSE_SITES} reuse site UUIDs may be supplied`,
+    );
+    for (const token of tokens) addId(token);
+  }
+  if (Array.isArray(declaration.reuseFromSiteIds)) {
+    for (const item of declaration.reuseFromSiteIds) addId(item);
+  }
+  check(
+    seen.size <= SITE_MAX_REUSE_SITES,
+    `At most ${SITE_MAX_REUSE_SITES} reuse site UUIDs may be supplied`,
+  );
+  return [...seen];
+}
+
+function parseBundleEncoding(request) {
+  const rawType = (request.headers.get("content-type") ?? "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  const isGzipType = rawType === SITE_BUNDLE_GZIP_CONTENT_TYPE;
+  const isPlainType = rawType === SITE_BUNDLE_CONTENT_TYPE;
+  check(
+    isGzipType || isPlainType,
+    `Use ${SITE_BUNDLE_CONTENT_TYPE} or ${SITE_BUNDLE_GZIP_CONTENT_TYPE}`,
+    415,
+  );
+  const rawEncoding = (request.headers.get("content-encoding") ?? "")
+    .trim()
+    .toLowerCase();
+  check(
+    rawEncoding === "" || rawEncoding === "identity" || rawEncoding === "gzip",
+    "Unsupported bundle content-encoding",
+    415,
+  );
+  return { gzipped: isGzipType || rawEncoding === "gzip" };
 }
 
 async function authorize(request, digest) {
@@ -387,27 +564,53 @@ export function createSiteService(
   { now = Date.now, logger = console } = {},
 ) {
   const readJson = async (key) => decode(await store.get(key));
+  const storeHead = async (key) =>
+    typeof store.head === "function"
+      ? Boolean(await store.head(key))
+      : (await store.get(key)) !== null;
+  const storeCopy = async (sourceKey, targetKey, contentType) => {
+    if (typeof store.copy === "function") {
+      return Boolean(await store.copy(sourceKey, targetKey, contentType));
+    }
+    const raw = await store.get(sourceKey);
+    if (raw === null) return false;
+    return Boolean(await store.create(targetKey, raw, contentType));
+  };
 
-  async function rejectLateWrite(id, key) {
-    if (!(await store.get(keyFor(id, "revoked.json")))) return;
+  async function rejectLateWrite(id, keys) {
+    if (!(await storeHead(keyFor(id, "revoked.json")))) return;
     await store.create(maintenanceKeyFor(id), "{}", JSON_TYPE);
-    await store.delete(key);
+    const list = Array.isArray(keys) ? keys : [keys];
+    await Promise.all(list.map((key) => store.delete(key)));
     return missing();
   }
 
-  async function available(id) {
-    if (await store.get(keyFor(id, "revoked.json"))) return missing();
-    const site = await readJson(keyFor(id, "site.json"));
-    if (!site || (site.expiresAt && Date.parse(site.expiresAt) <= now())) {
-      return missing();
+  async function availableOrNull(id) {
+    if (!UUID.test(id ?? "")) return null;
+    const [revoked, site] = await Promise.all([
+      storeHead(keyFor(id, "revoked.json")),
+      readJson(keyFor(id, "site.json")),
+    ]);
+    if (revoked || !site || (site.expiresAt && Date.parse(site.expiresAt) <= now())) {
+      return null;
     }
     return site;
   }
 
+  async function available(id) {
+    const site = await availableOrNull(id);
+    if (!site) return missing();
+    return site;
+  }
+
   async function draft(id, request) {
-    if (await store.get(keyFor(id, "revoked.json"))) return missing();
-    const upload = await readJson(keyFor(id, "upload.json"));
+    const [revoked, upload, finalized] = await Promise.all([
+      storeHead(keyFor(id, "revoked.json")),
+      readJson(keyFor(id, "upload.json")),
+      readJson(keyFor(id, "finalized.json")),
+    ]);
     if (
+      revoked ||
       !upload ||
       upload.kind !== "site" ||
       !(await authorize(request, upload.uploadTokenSha256))
@@ -419,7 +622,6 @@ export function createSiteService(
       "Upload expired; create a new upload",
       410,
     );
-    const finalized = await readJson(keyFor(id, "finalized.json"));
     check(
       !finalized || finalized.state === "published",
       "Upload expired; create a new upload",
@@ -662,19 +864,24 @@ export function createSiteService(
       const tail = route[2];
 
       if (id === "uploads" && tail === "" && request.method === "POST") {
-        const declaration = validateSiteDeclaration(await jsonBody(request));
+        const declaration = validateSiteDeclaration(
+          await jsonBody(request, SITE_DECLARATION_JSON_LIMIT),
+        );
+        const reuseIds = parseReuseSiteIds(request, declaration);
+        const { reuseFromSiteIds: _ignoredReuseIds, ...persistedDeclaration } =
+          declaration;
         const newId = crypto.randomUUID();
         const token = newToken();
         const at = now();
         const upload = {
           kind: "site",
-          ...declaration,
+          ...persistedDeclaration,
           id: newId,
           createdAt: new Date(at).toISOString(),
           uploadExpiresAt: new Date(at + 3600000).toISOString(),
           uploadTokenSha256: await sha256(token),
-          expiresAt: declaration.expiresInSeconds
-            ? new Date(at + declaration.expiresInSeconds * 1000).toISOString()
+          expiresAt: persistedDeclaration.expiresInSeconds
+            ? new Date(at + persistedDeclaration.expiresInSeconds * 1000).toISOString()
             : null,
         };
         check(
@@ -687,14 +894,250 @@ export function createSiteService(
           409,
         );
         await store.create(maintenanceKeyFor(newId), "{}", JSON_TYPE);
+
+        const requiredByDigest = new Map();
+        for (const item of persistedDeclaration.files) {
+          let entry = requiredByDigest.get(item.sha256);
+          if (!entry) {
+            entry = {
+              bytes: item.bytes,
+              primaryType: item.contentType,
+              types: new Set(),
+            };
+            requiredByDigest.set(item.sha256, entry);
+          }
+          entry.types.add(item.contentType);
+        }
+
+        const maxBundleEntries =
+          Number.isInteger(store.maxBundleEntries) && store.maxBundleEntries >= 1
+            ? Math.min(SITE_LIMITS.files, store.maxBundleEntries)
+            : SITE_LIMITS.files;
+        const copiedDigests = new Set();
+        if (reuseIds.length > 0) {
+          const donorSites = (
+            await Promise.all(
+              reuseIds.map((donorId) =>
+                availableOrNull(donorId).catch(() => null),
+              ),
+            )
+          ).filter(Boolean);
+
+          const donorIndex = donorSites.map((donorSite) => {
+            const filesByDigest = new Map();
+            for (const file of donorSite.files ?? []) {
+              let meta = filesByDigest.get(file.sha256);
+              if (!meta) {
+                meta = { bytes: file.bytes, types: new Set(), hasText: false };
+                filesByDigest.set(file.sha256, meta);
+              }
+              meta.types.add(file.contentType);
+              if (isTextSiteContentType(file.contentType)) meta.hasText = true;
+            }
+            return { id: donorSite.id, filesByDigest };
+          });
+
+          const donorsByDigest = new Map();
+          for (const [digest, reqInfo] of requiredByDigest) {
+            const matchingDonors = [];
+            for (const donor of donorIndex) {
+              const srcMeta = donor.filesByDigest.get(digest);
+              if (!srcMeta || srcMeta.bytes !== reqInfo.bytes) continue;
+              const typesCompatible = [...reqInfo.types].every(
+                (reqType) =>
+                  srcMeta.types.has(reqType) ||
+                  (isTextSiteContentType(reqType) && srcMeta.hasText),
+              );
+              if (typesCompatible) matchingDonors.push(donor.id);
+            }
+            if (matchingDonors.length > 0) {
+              donorsByDigest.set(digest, matchingDonors);
+            }
+          }
+
+          const maxReuseCopyAttempts =
+            Number.isInteger(store.maxReuseCopies) && store.maxReuseCopies >= 0
+              ? store.maxReuseCopies
+              : SITE_LIMITS.files * 2;
+          let copyAttempts = 0;
+          let rollbackFailed = false;
+          let rollbackError = null;
+          const copiedByDonor = new Map();
+          const copyQueue = [...donorsByDigest.entries()].sort(
+            ([leftDigest], [rightDigest]) =>
+              requiredByDigest.get(rightDigest).bytes -
+              requiredByDigest.get(leftDigest).bytes,
+          );
+          for (let offset = 0; offset < copyQueue.length; offset += 12) {
+            if (rollbackFailed || copyAttempts >= maxReuseCopyAttempts) break;
+            const batch = copyQueue.slice(offset, offset + 12);
+            await Promise.all(
+              batch.map(async ([digest, donorIds]) => {
+                const reqInfo = requiredByDigest.get(digest);
+                const targetKey = keyFor(newId, `blobs/${digest}`);
+                for (const donorId of donorIds) {
+                  if (rollbackFailed || copyAttempts >= maxReuseCopyAttempts) {
+                    break;
+                  }
+                  copyAttempts += 1;
+                  try {
+                    const ok = await storeCopy(
+                      keyFor(donorId, `blobs/${digest}`),
+                      targetKey,
+                      reqInfo.primaryType,
+                    );
+                    if (ok) {
+                      copiedDigests.add(digest);
+                      let list = copiedByDonor.get(donorId);
+                      if (!list) {
+                        list = [];
+                        copiedByDonor.set(donorId, list);
+                      }
+                      list.push({ digest, targetKey });
+                      break;
+                    }
+                  } catch (copyErr) {
+                    // An exception (e.g. client timeout while remote CopyObject is still in flight) leaves targetKey
+                    // write timing uncertain: a late remote commit could land after delete(targetKey). Fail closed by
+                    // poisoning the draft and refusing to issue an uploadToken; sweepSites will purge any late object.
+                    rollbackFailed = true;
+                    rollbackError = copyErr;
+                    await store.delete(targetKey).catch(() => {});
+                    break;
+                  }
+                }
+              }),
+            );
+          }
+
+          if (!rollbackFailed && copiedByDonor.size > 0) {
+            await Promise.all(
+              [...copiedByDonor.entries()].map(async ([donorId, items]) => {
+                const stillLive = await availableOrNull(donorId).catch(
+                  () => null,
+                );
+                if (!stillLive) {
+                  for (const { digest } of items) copiedDigests.delete(digest);
+                  const deletions = await Promise.allSettled(
+                    items.map(({ targetKey }) => store.delete(targetKey)),
+                  );
+                  const failed = deletions.find(
+                    (outcome) => outcome.status === "rejected",
+                  );
+                  if (failed) {
+                    rollbackFailed = true;
+                    rollbackError = failed.reason;
+                  }
+                }
+              }),
+            );
+          }
+
+          if (rollbackFailed) {
+            await store
+              .create(
+                keyFor(newId, "revoked.json"),
+                JSON.stringify({ revokedAt: new Date(now()).toISOString() }),
+                JSON_TYPE,
+              )
+              .catch(() => {});
+            throw (
+              rollbackError ??
+              new Error("Unable to roll back invalidated reuse copies")
+            );
+          }
+        }
+
+        const missingSha256s = [...requiredByDigest.keys()].filter(
+          (digest) => !copiedDigests.has(digest),
+        );
         return reply(201, {
           id: newId,
           uploadToken: token,
           uploadExpiresAt: upload.uploadExpiresAt,
+          missingSha256s,
+          bundleMaxBytes: SITE_BUNDLE_MAX_RAW_BYTES,
+          bundleMaxEntries: maxBundleEntries,
         });
       }
 
       if (!UUID.test(id ?? "")) return missing();
+
+      if (request.method === "PUT" && tail === "/uploads/bundle") {
+        const upload = await draft(id, request);
+        const maxBundleEntries =
+          Number.isInteger(store.maxBundleEntries) && store.maxBundleEntries >= 1
+            ? Math.min(SITE_LIMITS.files, store.maxBundleEntries)
+            : SITE_LIMITS.files;
+        const { gzipped } = parseBundleEncoding(request);
+        const wireBytes = await boundedBody(request, SITE_BUNDLE_MAX_RAW_BYTES);
+        const rawBundle = gzipped
+          ? await decompressGzipBounded(wireBytes, SITE_BUNDLE_MAX_RAW_BYTES)
+          : wireBytes;
+        const entries = decodeSiteBlobBundle(
+          rawBundle,
+          SITE_BUNDLE_MAX_RAW_BYTES,
+          maxBundleEntries,
+        );
+
+        const declaredByDigest = new Map();
+        for (const item of upload.files) {
+          let list = declaredByDigest.get(item.sha256);
+          if (!list) {
+            list = [];
+            declaredByDigest.set(item.sha256, list);
+          }
+          list.push(item);
+        }
+
+        const validated = [];
+        for (const entry of entries) {
+          const matches = declaredByDigest.get(entry.sha256);
+          check(
+            matches && matches.length > 0,
+            "Site file blob was not declared",
+          );
+          const expectedBytes = matches[0].bytes;
+          check(
+            entry.bytes.byteLength === expectedBytes &&
+              (await sha256(entry.bytes)) === entry.sha256,
+            "Uploaded bytes do not match declaration",
+          );
+          const seenTypes = new Set();
+          for (const item of matches) {
+            if (seenTypes.has(item.contentType)) continue;
+            seenTypes.add(item.contentType);
+            verifySitePayloadBytes(entry.bytes, item.contentType);
+          }
+          validated.push({
+            digest: entry.sha256,
+            bytes: entry.bytes,
+            contentType: matches[0].contentType,
+          });
+        }
+
+        const writtenKeys = [];
+        for (let offset = 0; offset < validated.length; offset += 12) {
+          const batch = validated.slice(offset, offset + 12);
+          await Promise.all(
+            batch.map(async (item) => {
+              const key = keyFor(id, `blobs/${item.digest}`);
+              if (!(await store.create(key, item.bytes, item.contentType))) {
+                const existing = await store.get(key);
+                check(
+                  existing !== null &&
+                    (await sha256(existing)) === item.digest,
+                  "Uploaded object conflicts",
+                  409,
+                );
+              }
+              writtenKeys.push(key);
+            }),
+          );
+        }
+        await rejectLateWrite(id, writtenKeys);
+        return reply(204);
+      }
 
       if (
         request.method === "PUT" &&
@@ -739,13 +1182,13 @@ export function createSiteService(
         const uniqueDigests = [
           ...new Set(upload.files.map((item) => item.sha256)),
         ];
-        for (let offset = 0; offset < uniqueDigests.length; offset += 6) {
-          const batch = uniqueDigests.slice(offset, offset + 6);
+        for (let offset = 0; offset < uniqueDigests.length; offset += 16) {
+          const batch = uniqueDigests.slice(offset, offset + 16);
           const present = await Promise.all(
-            batch.map((digest) => store.get(keyFor(id, `blobs/${digest}`))),
+            batch.map((digest) => storeHead(keyFor(id, `blobs/${digest}`))),
           );
           check(
-            present.every((item) => item !== null),
+            present.every(Boolean),
             "Site files are not fully uploaded",
             409,
           );

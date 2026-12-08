@@ -107,7 +107,7 @@ async function createCliSession(raw = codexCliJsonl(13), name = "session.jsonl")
 test("renders a self-describing root and command help contract", () => {
   const expectedOptions = {
     document: ["asset-root", "cursor", "dry-run", "expires", "format", "json", "limit", "revoke", "token", "url"],
-    site: ["dry-run", "entry", "expires", "format", "json", "offset", "page", "revoke", "token", "url"],
+    site: ["dry-run", "entry", "expires", "format", "json", "offset", "page", "reuse-from", "revoke", "token", "url"],
     sessions: ["format", "limit", "offset"],
     analyze: ["format"],
     insights: [

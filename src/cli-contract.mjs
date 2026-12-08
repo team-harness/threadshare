@@ -212,6 +212,11 @@ export const OPTION_DEFINITIONS = Object.freeze({
     type: "boolean",
     description: "Create a client-held revoke capability and ask the service to enable revocation.",
   },
+  "reuse-from": {
+    type: "value",
+    placeholder: "<site-url[,site-url...]>",
+    description: "Reuse unchanged blobs from up to 8 live static site shares on the same Threadshare origin.",
+  },
   token: {
     type: "opaque",
     placeholder: "<token>",
@@ -280,7 +285,7 @@ export const COMMAND_SPECS = Object.freeze({
       argument("action", "<share|read|revoke>", "Static site action."),
       argument("target", "<directory|url|id>", "Local directory for share; site URL or UUID for read or revoke."),
     ],
-    options: ["dry-run", "entry", "expires", "format", "json", "offset", "page", "revoke", "token", "url"],
+    options: ["dry-run", "entry", "expires", "format", "json", "offset", "page", "reuse-from", "revoke", "token", "url"],
     defaults: [
       "Immutable snapshots; changes require publishing a new link.",
       "Permanent, non-revocable unless --expires or --revoke is requested.",
@@ -288,6 +293,7 @@ export const COMMAND_SPECS = Object.freeze({
     ],
     optionDetails: {
       entry: "share only: relative .html or .htm file inside the directory.",
+      "reuse-from": "share only: comma-separated live site URLs or UUIDs on the same origin for server-side blob deduplication.",
       page: "read only: inspect one relative file inside the shared site.",
       offset: "read only: start reading a text site file at this UTF-8 byte offset.",
       format: "read only: agent (default), markdown, or json.",
@@ -299,9 +305,9 @@ export const COMMAND_SPECS = Object.freeze({
       "revoke: permanently deny site manifest and asset reads.",
     ],
     constraints: [
-      "share options: --entry, --dry-run, --expires, --revoke, --json, --url.",
+      "share options: --entry, --dry-run, --expires, --revoke, --reuse-from, --json, --url.",
       "read options: --page, --offset, --format, --url. revoke: --token, --json, --url.",
-      "Supports ≤128 static web files, ≤8 directory levels, ≤32 MiB per file, and ≤64 MiB deduplicated total.",
+      "Supports ≤512 static web files, ≤8 directory levels, ≤32 MiB per file, and ≤64 MiB deduplicated total.",
       "Served at /site/<uuid>-<hash>/<path> under a path-scoped sandbox CSP so relative HTML links and shared local CSS/JS/images/fonts work natively.",
     ],
     examples: [

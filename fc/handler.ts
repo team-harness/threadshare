@@ -27,7 +27,7 @@ import {
   selectAgentTranscript,
 } from "../src/agent-transcript.mjs";
 import staticAssets from "./static-assets";
-import { documentOssStore } from './document-oss-store';
+import { documentOssStore, resolveOssBucketOrigin } from './document-oss-store';
 import { createDocumentService, sweepDocuments } from '../src/document-service.mjs';
 import { createSiteService, sweepSites } from '../src/site-service.mjs';
 import { documentAgentResponse } from '../src/document-read.mjs';
@@ -186,9 +186,10 @@ function ossRequest(
     date,
   };
   if (contentType) headers["content-type"] = contentType;
+  const ossOrigin = resolveOssBucketOrigin(environment, bucket, region);
   return {
     headers,
-    url: `https://${bucket}.oss-${region}.aliyuncs.com/${encodeObjectKey(key)}`,
+    url: `${ossOrigin}/${encodeObjectKey(key)}`,
   };
 }
 
@@ -428,7 +429,7 @@ export function createHandler({
       }
       if (path.startsWith('/api/v1/sites') || path.startsWith('/site/')) {
         const maxSiteBytes =
-          method === 'PUT' && /^\/api\/v1\/sites\/[^/]+\/uploads\/blobs\/[0-9a-f]{64}$/.test(path)
+          method === 'PUT' && /^\/api\/v1\/sites\/[^/]+\/uploads\/(?:blobs\/[0-9a-f]{64}|bundle)$/.test(path)
             ? DOCUMENT_HTML_UPLOAD_MAX_BYTES
             : DOCUMENT_DEFAULT_MAX_BYTES;
         if (event.body && Buffer.byteLength(event.body, event.isBase64Encoded ? 'base64' : 'utf8') > maxSiteBytes) {
@@ -441,7 +442,7 @@ export function createHandler({
         }
         const origin = publicUrl.origin;
         const requestHeaders = new Headers();
-        for (const name of ['content-type', 'content-length', 'authorization', 'origin']) {
+        for (const name of ['content-type', 'content-length', 'content-encoding', 'authorization', 'origin', 'x-threadshare-reuse-sites']) {
           const value = header(event, name); if (value) requestHeaders.set(name, value);
         }
         const mergedAccept = acceptHeader(event);

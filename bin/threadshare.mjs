@@ -900,6 +900,7 @@ async function main() {
         dryRun: options["dry-run"] === true,
         expiresInSeconds: parseExpiresDuration(options.expires, command),
         revoke: options.revoke === true,
+        reuseFrom: options["reuse-from"],
         json: options.json === true,
         format: options.format,
         token: options.token,

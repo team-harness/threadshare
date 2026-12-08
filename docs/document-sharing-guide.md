@@ -20,7 +20,7 @@ threadshare site read '<站点链接>' --page mobile.html --format json
 threadshare site revoke '<站点链接>' --token '<保存的 token>' --json
 ```
 
-发布后返回 `/site/<uuid>-<hash>/<entry>`，整套文件挂载在同一路径前缀下，支持原生 `<a href="other.html">` 相对跳转、子目录 `index.html` 解析、内容寻址 `blobs/<sha256>` 去重存储（最多 128 个静态文件、单文件 32 MiB、去重总计 64 MiB）、路径级 `sandbox allow-scripts` CSP 隔离、无脚本静态 Agent 提示与隔离式交接浮层，以及 `?format=agent`（含单次 1 MiB 分段 `offset` 续读指引）拓扑与源码导出。
+发布后返回 `/site/<uuid>-<hash>/<entry>`，整套文件挂载在同一路径前缀下，支持原生 `<a href="other.html">` 相对跳转、子目录 `index.html` 解析、内容寻址 `blobs/<sha256>` 去重存储（最多 512 个静态文件、单文件 32 MiB、去重总计 64 MiB）、路径级 `sandbox allow-scripts` CSP 隔离、无脚本静态 Agent 提示与隔离式交接浮层，以及 `?format=agent`（含单次 1 MiB 分段 `offset` 续读指引）拓扑与源码导出。
 
 ## 分享与收集反馈
 

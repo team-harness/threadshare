@@ -34,6 +34,7 @@ interface R2StoredObject {
 interface ChatShareBucket {
   list(options: { prefix: string; limit: number; cursor?: string }): Promise<any>;
   get(key: string): Promise<R2StoredObject | null>;
+  head?(key: string): Promise<object | null>;
   put(
     key: string,
     value: string | Uint8Array,
