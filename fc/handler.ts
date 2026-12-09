@@ -27,7 +27,12 @@ import {
   selectAgentTranscript,
 } from "../src/agent-transcript.mjs";
 import staticAssets from "./static-assets";
-import { documentOssStore } from './document-oss-store';
+import {
+  documentOssStore,
+  OSS_READ_TIMEOUT_MS,
+  OSS_WRITE_TIMEOUT_MS,
+  resolveOssBucketOrigin,
+} from './document-oss-store';
 import { createDocumentService, sweepDocuments } from '../src/document-service.mjs';
 import { createSiteService, sweepSites } from '../src/site-service.mjs';
 import { documentAgentResponse } from '../src/document-read.mjs';
@@ -68,6 +73,7 @@ interface HandlerOptions {
   fetchImpl?: typeof fetch;
   logger?: Pick<Console, "error">;
   now?: () => number;
+  timeoutSignal?: (milliseconds: number) => AbortSignal;
 }
 
 function json(statusCode: number, payload: object, cors = true): FcResponse {
@@ -166,7 +172,12 @@ function ossRequest(
   contentType = "",
 ): { headers: Record<string, string>; url: string } {
   const bucket = environmentValue(environment, "THREADSHARE_OSS_BUCKET", "CHAT_SHARE_OSS_BUCKET");
-  const region = environmentValue(environment, "THREADSHARE_OSS_REGION", "CHAT_SHARE_OSS_REGION");
+  const hasCustomEndpoint = Boolean(
+    (environment.THREADSHARE_OSS_ENDPOINT ?? environment.CHAT_SHARE_OSS_ENDPOINT)?.trim(),
+  );
+  const region = hasCustomEndpoint
+    ? ""
+    : environmentValue(environment, "THREADSHARE_OSS_REGION", "CHAT_SHARE_OSS_REGION");
   const accessKeyId = environmentValue(
     environment,
     "THREADSHARE_OSS_ACCESS_KEY_ID",
@@ -186,9 +197,10 @@ function ossRequest(
     date,
   };
   if (contentType) headers["content-type"] = contentType;
+  const ossOrigin = resolveOssBucketOrigin(environment, bucket, region);
   return {
     headers,
-    url: `https://${bucket}.oss-${region}.aliyuncs.com/${encodeObjectKey(key)}`,
+    url: `${ossOrigin}/${encodeObjectKey(key)}`,
   };
 }
 
@@ -197,12 +209,15 @@ async function saveHistory(
   id: string,
   environment: Environment,
   fetchImpl: typeof fetch,
+  timeoutSignal: (milliseconds: number) => AbortSignal = AbortSignal.timeout,
 ): Promise<void> {
   const request = ossRequest(environment, "PUT", shareKey(id), JSON_CONTENT_TYPE);
   const response = await fetchImpl(request.url, {
     method: "PUT",
     headers: request.headers,
     body: raw,
+    redirect: "error",
+    signal: timeoutSignal(OSS_WRITE_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`OSS write failed with ${response.status}`);
 }
@@ -213,8 +228,9 @@ async function loadHistory(
   fetchImpl: typeof fetch,
   now: () => number,
   logger: Pick<Console, "error">,
+  timeoutSignal: (milliseconds: number) => AbortSignal = AbortSignal.timeout,
 ): Promise<FcResponse> {
-  const stored = await loadAvailableShare(id, environment, fetchImpl, now, logger);
+  const stored = await loadAvailableShare(id, environment, fetchImpl, now, logger, timeoutSignal);
   if (!stored) return json(404, { error: "Shared history was not found" });
   return {
     statusCode: 200,
@@ -229,13 +245,14 @@ async function loadAvailableShare(
   fetchImpl: typeof fetch,
   now: () => number,
   logger: Pick<Console, "error">,
+  timeoutSignal: (milliseconds: number) => AbortSignal = AbortSignal.timeout,
 ) {
   if (!isShareId(id)) return undefined;
-  const stored = await loadStoredShare(id, environment, fetchImpl);
+  const stored = await loadStoredShare(id, environment, fetchImpl, timeoutSignal);
   if (!stored) return undefined;
   if (isShareExpired(stored.expiresAt, now())) {
     try {
-      await deleteHistory(id, environment, fetchImpl);
+      await deleteHistory(id, environment, fetchImpl, timeoutSignal);
     } catch (error) {
       logger.error("Threadshare expired share deletion failed", error);
     }
@@ -248,9 +265,14 @@ async function loadStoredShare(
   id: string,
   environment: Environment,
   fetchImpl: typeof fetch,
+  timeoutSignal: (milliseconds: number) => AbortSignal = AbortSignal.timeout,
 ): Promise<ReturnType<typeof decodeStoredShare> | undefined> {
   const request = ossRequest(environment, "GET", shareKey(id));
-  const response = await fetchImpl(request.url, { headers: request.headers });
+  const response = await fetchImpl(request.url, {
+    headers: request.headers,
+    redirect: "error",
+    signal: timeoutSignal(OSS_READ_TIMEOUT_MS),
+  });
   if (response.status === 404) return undefined;
   if (!response.ok) throw new Error(`OSS read failed with ${response.status}`);
   return decodeStoredShare(await response.text());
@@ -260,9 +282,15 @@ async function deleteHistory(
   id: string,
   environment: Environment,
   fetchImpl: typeof fetch,
+  timeoutSignal: (milliseconds: number) => AbortSignal = AbortSignal.timeout,
 ): Promise<void> {
   const request = ossRequest(environment, "DELETE", shareKey(id));
-  const response = await fetchImpl(request.url, { method: "DELETE", headers: request.headers });
+  const response = await fetchImpl(request.url, {
+    method: "DELETE",
+    headers: request.headers,
+    redirect: "error",
+    signal: timeoutSignal(OSS_READ_TIMEOUT_MS),
+  });
   if (!response.ok && response.status !== 404) {
     throw new Error(`OSS delete failed with ${response.status}`);
   }
@@ -273,15 +301,16 @@ async function revokeHistory(
   authorization: string | undefined,
   environment: Environment,
   fetchImpl: typeof fetch,
+  timeoutSignal: (milliseconds: number) => AbortSignal = AbortSignal.timeout,
 ): Promise<FcResponse> {
   if (!isShareId(id)) return json(404, { error: "Shared history was not found" }, false);
-  const stored = await loadStoredShare(id, environment, fetchImpl);
+  const stored = await loadStoredShare(id, environment, fetchImpl, timeoutSignal);
   if (!stored) return json(404, { error: "Shared history was not found" }, false);
   const token = parseRevokeAuthorization(authorization);
   if (!(await revokeTokenMatches(stored.revokeTokenSha256, token))) {
     return json(404, { error: "Shared history was not found" }, false);
   }
-  await deleteHistory(id, environment, fetchImpl);
+  await deleteHistory(id, environment, fetchImpl, timeoutSignal);
   return { statusCode: 204, headers: {} };
 }
 
@@ -304,10 +333,11 @@ async function readAgentShare(
   fetchImpl: typeof fetch,
   now: () => number,
   logger: Pick<Console, "error">,
+  timeoutSignal: (milliseconds: number) => AbortSignal = AbortSignal.timeout,
 ): Promise<FcResponse> {
   const id = searchParams.get("id");
   if (!id || !isShareId(id)) return agentResponse(method, 404);
-  const stored = await loadAvailableShare(id, environment, fetchImpl, now, logger);
+  const stored = await loadAvailableShare(id, environment, fetchImpl, now, logger, timeoutSignal);
   return stored ? agentResponse(method, 200, stored) : agentResponse(method, 404);
 }
 
@@ -373,6 +403,7 @@ export function createHandler({
   fetchImpl = fetch,
   logger = console,
   now = Date.now,
+  timeoutSignal = AbortSignal.timeout,
 }: HandlerOptions = {}) {
   return async function handler(event: FcEvent): Promise<FcResponse> {
     const method = eventMethod(event);
@@ -384,7 +415,7 @@ export function createHandler({
       if (event.triggerName === 'threadshare-document-cleanup') {
         // FC timer is an invocation event, never an unauthenticated HTTP route.
         if (event.httpMethod || event.requestContext?.http || event.path || event.rawPath) return json(400, { error: 'Invalid timer event' }, false);
-        const store = documentOssStore(environment, fetchImpl);
+        const store = documentOssStore(environment, fetchImpl, timeoutSignal);
         const runDocSweep = async () => {
           const saved = await store.get('document-maintenance-cursor.json');
           const cursor = saved ? JSON.parse(new TextDecoder().decode(saved)).cursor : null;
@@ -428,7 +459,7 @@ export function createHandler({
       }
       if (path.startsWith('/api/v1/sites') || path.startsWith('/site/')) {
         const maxSiteBytes =
-          method === 'PUT' && /^\/api\/v1\/sites\/[^/]+\/uploads\/blobs\/[0-9a-f]{64}$/.test(path)
+          method === 'PUT' && /^\/api\/v1\/sites\/[^/]+\/uploads\/(?:blobs\/[0-9a-f]{64}|bundle)$/.test(path)
             ? DOCUMENT_HTML_UPLOAD_MAX_BYTES
             : DOCUMENT_DEFAULT_MAX_BYTES;
         if (event.body && Buffer.byteLength(event.body, event.isBase64Encoded ? 'base64' : 'utf8') > maxSiteBytes) {
@@ -441,14 +472,14 @@ export function createHandler({
         }
         const origin = publicUrl.origin;
         const requestHeaders = new Headers();
-        for (const name of ['content-type', 'content-length', 'authorization', 'origin']) {
+        for (const name of ['content-type', 'content-length', 'content-encoding', 'authorization', 'origin', 'x-threadshare-reuse-sites']) {
           const value = header(event, name); if (value) requestHeaders.set(name, value);
         }
         const mergedAccept = acceptHeader(event);
         if (mergedAccept) requestHeaders.set('accept', mergedAccept);
         const body = event.body === undefined || ['GET', 'HEAD'].includes(method) ? undefined : Buffer.from(event.body, event.isBase64Encoded ? 'base64' : 'utf8');
         const request = new Request(`${origin}${path}${searchParams.size ? `?${searchParams}` : ''}`, { method, headers: requestHeaders, body });
-        const service = createSiteService(documentOssStore(environment, fetchImpl), { now, logger });
+        const service = createSiteService(documentOssStore(environment, fetchImpl, timeoutSignal), { now, logger });
         const response = (await service(request)) ?? (path.startsWith('/api/')
           ? new Response(JSON.stringify({ error: 'Not found' }), { status: 404, headers: { 'cache-control': 'no-store', 'content-type': JSON_CONTENT_TYPE } })
           : new Response(method === 'HEAD' ? null : 'Site was not found', { status: 404, headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' } }));
@@ -491,7 +522,7 @@ export function createHandler({
         if (docAccept) requestHeaders.set('accept', docAccept);
         const body = event.body === undefined || ['GET', 'HEAD'].includes(method) ? undefined : Buffer.from(event.body, event.isBase64Encoded ? 'base64' : 'utf8');
         const request = new Request(`${origin}${path}${searchParams.size ? `?${searchParams}` : ''}`, { method, headers: requestHeaders, body });
-        const service = createDocumentService(documentOssStore(environment, fetchImpl), { now, logger });
+        const service = createDocumentService(documentOssStore(environment, fetchImpl, timeoutSignal), { now, logger });
         let response: Response;
         if (path.startsWith('/api/')) response = await service(request) ?? new Response(null, { status: 404 });
         else if (!['GET', 'HEAD'].includes(method)) return viewerMethodNotAllowed();
@@ -556,7 +587,7 @@ export function createHandler({
           expiresInSeconds: creationOptions.expiresInSeconds,
           revokeTokenSha256: creationOptions.revokeTokenSha256,
         });
-        await saveHistory(JSON.stringify(stored), id, environment, fetchImpl);
+        await saveHistory(JSON.stringify(stored), id, environment, fetchImpl, timeoutSignal);
         return json(201, {
           id,
           ...(stored.expiresAt ? { expiresAt: stored.expiresAt } : {}),
@@ -568,7 +599,7 @@ export function createHandler({
       if (match) {
         if (method === "GET") {
           if (!isShareId(match[1])) return json(404, { error: "Shared history was not found" });
-          return await loadHistory(match[1], environment, fetchImpl, now, logger);
+          return await loadHistory(match[1], environment, fetchImpl, now, logger, timeoutSignal);
         }
         if (method === "DELETE") {
           return await revokeHistory(
@@ -576,6 +607,7 @@ export function createHandler({
             header(event, "authorization"),
             environment,
             fetchImpl,
+            timeoutSignal,
           );
         }
         return json(405, { error: "Method not allowed" }, method !== "DELETE");
@@ -596,6 +628,7 @@ export function createHandler({
             fetchImpl,
             now,
             logger,
+            timeoutSignal,
           );
         }
       }

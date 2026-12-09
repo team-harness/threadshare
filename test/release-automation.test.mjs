@@ -238,7 +238,7 @@ test("locks npm pack to the exact public root files", () => {
     { integrity, files: expectedPackageFiles },
   );
   assert.deepEqual(
-    validatePackOutput([{ ...packed, size: 448 * 1024, unpackedSize: 2048 * 1024 }], {
+    validatePackOutput([{ ...packed, size: 464 * 1024, unpackedSize: 2176 * 1024 }], {
       name: "@team-harness/threadshare",
       version: "0.4.2",
     }),
@@ -263,14 +263,14 @@ test("locks npm pack to the exact public root files", () => {
     /package files/,
   );
   assert.throws(
-    () => validatePackOutput([{ ...packed, size: 448 * 1024 + 1 }], {
+    () => validatePackOutput([{ ...packed, size: 464 * 1024 + 1 }], {
       name: "@team-harness/threadshare",
       version: "0.4.2",
     }),
     /compressed size/,
   );
   assert.throws(
-    () => validatePackOutput([{ ...packed, unpackedSize: 2048 * 1024 + 1 }], {
+    () => validatePackOutput([{ ...packed, unpackedSize: 2176 * 1024 + 1 }], {
       name: "@team-harness/threadshare",
       version: "0.4.2",
     }),

@@ -86,12 +86,21 @@ function ossFetch(store) {
     const key = decodeURIComponent(target.pathname.slice(1));
     const headers = options.headers;
     const immutable = headers["x-oss-forbid-overwrite"] === "true";
+    const canonicalOssHeaders = Object.entries(headers)
+      .filter(([name]) => name.toLowerCase().startsWith("x-oss-"))
+      .sort(([left], [right]) => {
+        const a = left.toLowerCase();
+        const b = right.toLowerCase();
+        return a < b ? -1 : a > b ? 1 : 0;
+      })
+      .map(([name, val]) => `${name.toLowerCase()}:${val}\n`)
+      .join("");
     const signed = [
       options.method,
       "",
       headers["content-type"] ?? "",
       headers.date,
-      `${immutable ? "x-oss-forbid-overwrite:true\n" : ""}/test/${key}`,
+      `${canonicalOssHeaders}/test/${key}`,
     ].join("\n");
     assert.equal(
       headers.authorization,
@@ -107,12 +116,37 @@ function ossFetch(store) {
         `<ListBucketResult>${page.keys.map((key) => `<Contents><Key>${key}</Key></Contents>`).join("")}<IsTruncated>${!!page.cursor}</IsTruncated>${page.cursor ? `<NextMarker>${page.cursor}</NextMarker>` : ""}</ListBucketResult>`,
       );
     }
+    if (options.method === "HEAD") {
+      const exists = await store.head(key);
+      return new Response(null, { status: exists ? 200 : 404 });
+    }
     if (options.method === "GET") {
       const data = await store.get(key);
       return new Response(data, { status: data ? 200 : 404 });
     }
     if (options.method === "PUT") {
       assert.equal(immutable, true);
+      const copySource = headers["x-oss-copy-source"];
+      if (copySource) {
+        assert.equal(headers["x-oss-metadata-directive"], "REPLACE");
+        assert.ok(copySource.startsWith("/test/"));
+        const sourceKey = copySource
+          .slice("/test/".length)
+          .split("/")
+          .map(decodeURIComponent)
+          .join("/");
+        const sourceData = await store.get(sourceKey);
+        if (!sourceData) {
+          return new Response("<Error><Code>NoSuchKey</Code></Error>", {
+            status: 404,
+          });
+        }
+        return (await store.copy(sourceKey, key))
+          ? new Response('<CopyObjectResult><ETag>"copied-etag"</ETag></CopyObjectResult>', { status: 200 })
+          : new Response("<Error><Code>FileAlreadyExists</Code></Error>", {
+              status: 409,
+            });
+      }
       return (await store.create(key, options.body))
         ? new Response(null, { status: 200 })
         : new Response("<Error><Code>FileAlreadyExists</Code></Error>", {
@@ -758,4 +792,422 @@ test("Worker and FC negotiate multi-valued Accept headers identically on /site/*
     assert.equal(await store.get(`sites/${up.id}/site.json`), null);
     assert.notEqual(await store.get(`sites/${up.id}/revoked.json`), null);
   }
+});
+
+test("Worker R2, FC internal OSS, and FC native custom-endpoint OSS support TSB1 gzip bundle uploads, X-Threadshare-Reuse-Sites CopyObject deduplication, and HEAD-only publish", async () => {
+  const {
+    SITE_BUNDLE_GZIP_CONTENT_TYPE,
+    SITE_REUSE_HEADER,
+    compressGzipBytes,
+    encodeSiteBlobBundle,
+  } = await import("../src/site-model.mjs");
+  const page1 = "<!doctype html><html><head><title>Deck V1</title></head><body><img src=\"hero.png\"></body></html>";
+  const page1V2 = "<!doctype html><html><head><title>Deck V2</title></head><body><img src=\"hero.png\"><p>Edited</p></body></html>";
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9S8AAAAASUVORK5CYII=",
+    "base64",
+  );
+  const d1 = await sha256(page1);
+  const d1V2 = await sha256(page1V2);
+  const dPng = await sha256(pngBytes);
+
+  for (const mode of ["r2", "oss-internal", "oss-native-endpoint"]) {
+    const store = memoryStore();
+    const seenHosts = new Set();
+    let blobGetsDuringPublish = 0;
+    let inPublish = false;
+    const rawGet = store.get.bind(store);
+    store.get = async (key) => {
+      if (inPublish && key.includes("/blobs/")) blobGetsDuringPublish += 1;
+      return rawGet(key);
+    };
+
+    let invoke;
+    if (mode === "r2") {
+      const worker = createWorker();
+      const bucket = {
+        ...r2(store),
+        async head(key) {
+          return (await store.head(key)) ? { key } : null;
+        },
+      };
+      invoke = (req) =>
+        worker.fetch(req, {
+          THREADSHARE_BUCKET: bucket,
+          ASSETS: { fetch: async () => new Response("<html>viewer</html>") },
+        });
+    } else {
+      const baseOss = ossFetch(store);
+      const customEnv =
+        mode === "oss-internal"
+          ? { ...env, THREADSHARE_OSS_INTERNAL: "1" }
+          : {
+              ...env,
+              THREADSHARE_OSS_ENDPOINT: "oss-cn-hangzhou-internal.aliyuncs.com",
+            };
+      const handler = (
+        mode === "oss-native-endpoint" ? createNativeHandler : createHandler
+      )({
+        environment: customEnv,
+        fetchImpl: async (url, opts) => {
+          seenHosts.add(new URL(url).host);
+          return baseOss(url, opts);
+        },
+      });
+      invoke = async (req) => {
+        const u = new URL(req.url);
+        const event = {
+          httpMethod: req.method,
+          rawPath: u.pathname,
+          rawQueryString: u.search.slice(1),
+          headers: { host: u.host, ...Object.fromEntries(req.headers) },
+          body: Buffer.from(await req.arrayBuffer()).toString("base64"),
+          isBase64Encoded: true,
+        };
+        const out = await handler(
+          mode === "oss-native-endpoint"
+            ? Buffer.from(JSON.stringify(event))
+            : event,
+        );
+        return new Response(
+          out.statusCode === 204
+            ? null
+            : out.isBase64Encoded
+              ? Buffer.from(out.body, "base64")
+              : out.body,
+          { status: out.statusCode, headers: out.headers },
+        );
+      };
+    }
+
+    // V1 upload via single TSB1 gzip bundle
+    const up1Res = await invoke(
+      new Request("https://test.local/api/v1/sites/uploads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: `Deck ${mode}`,
+          entry: "index.html",
+          files: [
+            {
+              path: "index.html",
+              sha256: d1,
+              bytes: Buffer.byteLength(page1),
+              contentType: "text/html; charset=utf-8",
+            },
+            {
+              path: "hero.png",
+              sha256: dPng,
+              bytes: pngBytes.length,
+              contentType: "image/png",
+            },
+          ],
+        }),
+      }),
+    );
+    assert.equal(up1Res.status, 201);
+    const up1 = await up1Res.json();
+    assert.deepEqual(up1.missingSha256s, [d1, dPng]);
+    assert.ok(up1.bundleMaxBytes >= 16 * 1024 * 1024);
+
+    const gz1 = await compressGzipBytes(
+      encodeSiteBlobBundle([
+        { sha256: d1, bytes: Buffer.from(page1, "utf8") },
+        { sha256: dPng, bytes: pngBytes },
+      ]),
+    );
+    const putBundle1 = await invoke(
+      new Request(`https://test.local/api/v1/sites/${up1.id}/uploads/bundle`, {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${up1.uploadToken}`,
+          "content-type": SITE_BUNDLE_GZIP_CONTENT_TYPE,
+        },
+        body: gz1,
+      }),
+    );
+    assert.equal(putBundle1.status, 204);
+
+    inPublish = true;
+    const pub1Res = await invoke(
+      new Request(`https://test.local/api/v1/sites/${up1.id}/publish`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${up1.uploadToken}` },
+      }),
+    );
+    inPublish = false;
+    assert.equal(pub1Res.status, 201);
+    assert.equal(blobGetsDuringPublish, 0, `${mode} publish must use HEAD without reading blob bodies`);
+
+    // V2 reuses hero.png via X-Threadshare-Reuse-Sites -> 0 re-upload for hero.png!
+    const up2Res = await invoke(
+      new Request("https://test.local/api/v1/sites/uploads", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [SITE_REUSE_HEADER]: up1.id,
+        },
+        body: JSON.stringify({
+          title: `Deck ${mode} V2`,
+          entry: "index.html",
+          files: [
+            {
+              path: "index.html",
+              sha256: d1V2,
+              bytes: Buffer.byteLength(page1V2),
+              contentType: "text/html; charset=utf-8",
+            },
+            {
+              path: "hero.png",
+              sha256: dPng,
+              bytes: pngBytes.length,
+              contentType: "image/png",
+            },
+          ],
+        }),
+      }),
+    );
+    assert.equal(up2Res.status, 201);
+    const up2 = await up2Res.json();
+    assert.deepEqual(up2.missingSha256s, [d1V2]);
+
+    const gz2 = await compressGzipBytes(
+      encodeSiteBlobBundle([{ sha256: d1V2, bytes: Buffer.from(page1V2, "utf8") }]),
+    );
+    assert.equal(
+      (
+        await invoke(
+          new Request(`https://test.local/api/v1/sites/${up2.id}/uploads/bundle`, {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${up2.uploadToken}`,
+              "content-type": SITE_BUNDLE_GZIP_CONTENT_TYPE,
+            },
+            body: gz2,
+          }),
+        )
+      ).status,
+      204,
+    );
+    const pub2 = await (
+      await invoke(
+        new Request(`https://test.local/api/v1/sites/${up2.id}/publish`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${up2.uploadToken}` },
+        }),
+      )
+    ).json();
+    const imgRes = await invoke(
+      new Request(
+        `https://test.local/site/${up2.id}-${pub2.revision.slice(0, 8)}/hero.png`,
+      ),
+    );
+    assert.equal(imgRes.status, 200);
+    assert.deepEqual(Buffer.from(await imgRes.arrayBuffer()), pngBytes);
+
+    if (mode === "oss-internal") {
+      assert.deepEqual([...seenHosts], ["test.oss-test-internal.aliyuncs.com"]);
+    } else if (mode === "oss-native-endpoint") {
+      assert.deepEqual([...seenHosts], ["test.oss-cn-hangzhou-internal.aliyuncs.com"]);
+    }
+  }
+});
+
+test("OSS CopyObject rejects 200 responses missing ETag", async () => {
+  const store = documentOssStore(env, async () => new Response("<CopyObjectResult></CopyObjectResult>", { status: 200 }));
+  await assert.rejects(store.copy("sites/a/blobs/1", "sites/b/blobs/1", "image/png"), /invalid CopyObjectResult/);
+});
+
+test("documentR2Store.copy streams source.body directly without buffering and guards null source.body", async () => {
+  const { documentR2Store } = await import("../src/document-r2-store.mjs");
+  const sourceStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 2, 3]));
+      controller.close();
+    },
+  });
+  let observedPutValue = null;
+  let canceledOnConflict = false;
+  const conflictStream = new ReadableStream({
+    cancel() {
+      canceledOnConflict = true;
+    },
+  });
+  const bucket = {
+    async get(key) {
+      if (key === "missing") return null;
+      if (key === "bodyless") return { body: null };
+      if (key === "conflict-src") return { body: conflictStream };
+      return { body: sourceStream };
+    },
+    async put(key, value) {
+      if (key === "conflict-dst") return null;
+      observedPutValue = value;
+      return { key };
+    },
+  };
+  const r2Store = documentR2Store(bucket);
+  assert.equal(await r2Store.copy("missing", "dst", "image/png"), false);
+  assert.equal(await r2Store.copy("bodyless", "dst", "image/png"), false);
+  assert.equal(await r2Store.copy("conflict-src", "conflict-dst", "image/png"), false);
+  assert.equal(canceledOnConflict, true);
+  assert.equal(await r2Store.copy("live-src", "dst", "image/png"), true);
+  assert.equal(observedPutValue, sourceStream, "must pass ReadableStream straight to bucket.put");
+});
+
+test("OSS store uses 30s write/copy vs 5s read/head/delete timeouts and supports REGION-free custom endpoints, CNAMEs, and loopback hosts", async () => {
+  const {
+    OSS_READ_TIMEOUT_MS,
+    OSS_WRITE_TIMEOUT_MS,
+    resolveOssBucketOrigin,
+  } = await import("../fc/document-oss-store.ts");
+
+  assert.equal(OSS_READ_TIMEOUT_MS, 5_000);
+  assert.equal(OSS_WRITE_TIMEOUT_MS, 30_000);
+
+  // Endpoint origin resolution across standard regional endpoint, pre-prefixed host, CNAME, localhost, IPv4, and IPv6
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "oss-cn-hangzhou-internal.aliyuncs.com" }, "my-bucket"),
+    "https://my-bucket.oss-cn-hangzhou-internal.aliyuncs.com",
+  );
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "my-bucket.oss-cn-hangzhou.aliyuncs.com" }, "my-bucket"),
+    "https://my-bucket.oss-cn-hangzhou.aliyuncs.com",
+  );
+  assert.equal(
+    resolveOssBucketOrigin(
+      { THREADSHARE_OSS_ENDPOINT: "https://oss-cname.example.com", THREADSHARE_OSS_CNAME: "1" },
+      "my-bucket",
+    ),
+    "https://oss-cname.example.com",
+  );
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "http://127.0.0.1:9000" }, "my-bucket"),
+    "http://127.0.0.1:9000",
+  );
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "http://localhost:9000" }, "my-bucket"),
+    "http://localhost:9000",
+  );
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "http://[::1]:9000" }, "my-bucket"),
+    "http://[::1]:9000",
+  );
+
+  // REGION-free custom CNAME endpoint + timeout tiering verification across all operations
+  const backing = memoryStore();
+  const baseOss = ossFetch(backing);
+  const observedTimeouts = [];
+  const observedOrigins = new Set();
+  const regionFreeEnv = {
+    THREADSHARE_OSS_BUCKET: "test",
+    THREADSHARE_OSS_ENDPOINT: "https://oss-cname.example.com",
+    THREADSHARE_OSS_CNAME: "true",
+    THREADSHARE_OSS_ACCESS_KEY_ID: "id",
+    THREADSHARE_OSS_ACCESS_KEY_SECRET: "secret",
+  };
+  const oss = documentOssStore(
+    regionFreeEnv,
+    async (url, opts) => {
+      observedOrigins.add(new URL(url).origin);
+      const target = new URL(url);
+      const key = decodeURIComponent(target.pathname.slice(1));
+      if (opts.method === "PUT" && opts.headers["x-oss-forbid-overwrite"] !== "true") {
+        backing.data.set(key, new TextEncoder().encode(String(opts.body)));
+        return new Response(null, { status: 200 });
+      }
+      return baseOss(url, opts);
+    },
+    (ms) => {
+      observedTimeouts.push(ms);
+      return AbortSignal.timeout(ms);
+    },
+  );
+
+  assert.equal(await oss.create("sites/s1/blobs/a", "hello", "text/plain"), true);
+  assert.equal(await oss.copy("sites/s1/blobs/a", "sites/s2/blobs/a", "text/plain"), true);
+  assert.equal(await oss.head("sites/s2/blobs/a"), true);
+  assert.deepEqual(await oss.get("sites/s2/blobs/a"), new TextEncoder().encode("hello"));
+  assert.deepEqual((await oss.list("sites/s2/", null, 10)).keys, ["sites/s2/blobs/a"]);
+  await oss.saveMaintenanceCursor("sites/s2/", "site-maintenance-cursor.json");
+  await oss.delete("sites/s2/blobs/a");
+
+  assert.deepEqual([...observedOrigins], ["https://oss-cname.example.com"]);
+  assert.deepEqual(observedTimeouts, [
+    OSS_WRITE_TIMEOUT_MS, // create
+    OSS_WRITE_TIMEOUT_MS, // copy
+    OSS_READ_TIMEOUT_MS, // head
+    OSS_READ_TIMEOUT_MS, // get
+    OSS_READ_TIMEOUT_MS, // list
+    OSS_READ_TIMEOUT_MS, // saveMaintenanceCursor
+    OSS_READ_TIMEOUT_MS, // delete
+  ]);
+
+  // FC /api/v1/shares handler also operates without THREADSHARE_OSS_REGION and applies tiered 30s write / 5s read+delete timeouts
+  const shareTimeouts = [];
+  const shareObjects = new Map();
+  const revokeToken = Buffer.alloc(32, 17).toString("base64url");
+  const revokeDigest = Buffer.from(await sha256(revokeToken), "hex").toString("base64url");
+  const fcHandler = createHandler({
+    environment: regionFreeEnv,
+    timeoutSignal: (ms) => {
+      shareTimeouts.push(ms);
+      return AbortSignal.timeout(ms);
+    },
+    fetchImpl: async (url, init = {}) => {
+      const parsed = new URL(url);
+      assert.equal(parsed.origin, "https://oss-cname.example.com");
+      assert.equal(init.redirect, "error");
+      assert.ok(init.signal instanceof AbortSignal);
+      const key = parsed.pathname.slice(1);
+      if (init.method === "PUT") {
+        shareObjects.set(key, init.body);
+        return new Response(null, { status: 200 });
+      }
+      if (init.method === "DELETE") {
+        shareObjects.delete(key);
+        return new Response(null, { status: 204 });
+      }
+      const saved = shareObjects.get(key);
+      return saved
+        ? new Response(saved, { status: 200, headers: { "content-type": "application/json" } })
+        : new Response("missing", { status: 404 });
+    },
+  });
+  const sharePost = await fcHandler({
+    httpMethod: "POST",
+    rawPath: "/api/v1/shares",
+    headers: {
+      host: "test.local",
+      "content-type": "application/json",
+      "x-threadshare-revoke-token-sha256": revokeDigest,
+    },
+    body: JSON.stringify({
+      format: "threadshare-history@v1",
+      schemaVersion: 1,
+      exportedAt: "2026-12-08T00:00:00.000Z",
+      conversation: { id: "c1", title: "Timeout Parity" },
+      entries: [],
+    }),
+  });
+  assert.equal(sharePost.statusCode, 201);
+  const { id: createdShareId } = JSON.parse(sharePost.body);
+  const shareGet = await fcHandler({
+    httpMethod: "GET",
+    rawPath: `/api/v1/shares/${createdShareId}`,
+    headers: { host: "test.local" },
+  });
+  assert.equal(shareGet.statusCode, 200);
+  const shareDelete = await fcHandler({
+    httpMethod: "DELETE",
+    rawPath: `/api/v1/shares/${createdShareId}`,
+    headers: { host: "test.local", authorization: `Bearer ${revokeToken}` },
+  });
+  assert.equal(shareDelete.statusCode, 204);
+  assert.deepEqual(shareTimeouts, [
+    OSS_WRITE_TIMEOUT_MS, // saveHistory PUT
+    OSS_READ_TIMEOUT_MS,  // loadHistory GET
+    OSS_READ_TIMEOUT_MS,  // revokeHistory GET
+    OSS_READ_TIMEOUT_MS,  // revokeHistory DELETE
+  ]);
 });

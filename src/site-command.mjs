@@ -5,13 +5,22 @@ import path from "node:path";
 import { DEFAULT_THREADSHARE_URL, cliDiagnostic } from "./cli-contract.mjs";
 import { readDocumentJson } from "./document-read.mjs";
 import {
+  CASE_INSENSITIVE_UUID,
+  DIGEST,
   SITE_AGENT_EXPORT_LIMIT,
   SITE_AGENT_PAGE_SLICE_BYTES,
+  SITE_BUNDLE_CLIENT_TARGET_BYTES,
+  SITE_BUNDLE_CONTENT_TYPE,
+  SITE_BUNDLE_GZIP_CONTENT_TYPE,
   SITE_LIMITS,
+  SITE_MAX_REUSE_SITES,
   SITE_RENDERER,
+  SITE_REUSE_HEADER,
   UUID,
   check,
   collectSiteAgentMetadata,
+  compressGzipBytes,
+  encodeSiteBlobBundle,
   extractHtmlMetadata,
   findDirectoryIndex,
   formatSiteAgentReport,
@@ -20,6 +29,7 @@ import {
   isValidSitePath,
   normalizeSitePath,
   parseSiteRequestPath,
+  partitionSiteBlobsForBundles,
   resolveSiteTargetFile,
   sha256,
   siteContentTypeForPath,
@@ -196,7 +206,7 @@ export async function prepareSite(directory, { entry: explicitEntry } = {}) {
 }
 
 export function siteLocation(reference, base) {
-  if (UUID.test(reference)) {
+  if (CASE_INSENSITIVE_UUID.test(reference)) {
     const id = reference.toLowerCase();
     const url = new URL(`/api/v1/sites/${id}`, base);
     check(["http:", "https:"].includes(url.protocol) && !url.username && !url.password, "Use an HTTP(S) site link");
@@ -237,7 +247,7 @@ export function siteLocation(reference, base) {
     };
   }
   const apiId = /^\/api\/v1\/sites\/([^/]+)$/.exec(url.pathname)?.[1];
-  check(UUID.test(apiId ?? "") && !url.search && !url.hash, "Use a static site share link or UUID");
+  check(CASE_INSENSITIVE_UUID.test(apiId ?? "") && !url.search && !url.hash, "Use a static site share link or UUID");
   const id = apiId.toLowerCase();
   return { kind: "api", id, base: url.origin, url: `${url.origin}/api/v1/sites/${id}`, subpath: null, trailingSlash: false, page: null, pageTrailingSlash: false, offset: null };
 }
@@ -278,7 +288,7 @@ export async function runSiteCommand(action, reference, options = {}) {
     "Use a server HTTP(S) origin",
   );
   const allowed = {
-    share: ["entry", "dry-run", "expires", "revoke", "json", "url"],
+    share: ["entry", "dry-run", "expires", "revoke", "reuse-from", "json", "url"],
     read: ["format", "page", "offset", "url"],
     revoke: ["token", "json", "url"],
   };
@@ -310,6 +320,48 @@ export async function runSiteCommand(action, reference, options = {}) {
     const token = options.revoke ? randomBytes(32).toString("base64url") : null;
     if (token) declaration.revokeTokenSha256 = await sha256(token);
 
+    const reuseSiteIds = [];
+    const rawReuse = options.reuseFrom ?? options["reuse-from"];
+    if (rawReuse !== undefined) {
+      const candidates = (
+        Array.isArray(rawReuse) ? rawReuse : String(rawReuse).split(",")
+      )
+        .map((item) => String(item).trim())
+        .filter(Boolean);
+      if (candidates.length === 0) {
+        throw cliDiagnostic(
+          "TS_USAGE_INVALID_VALUE",
+          "Provide at least one --reuse-from site reference.",
+          {
+            command: "site",
+            next: "Provide up to 8 comma-separated site URLs or UUIDs. Run `threadshare site --help`.",
+          },
+        );
+      }
+      const seenReuse = new Set();
+      for (const candidate of candidates) {
+        const loc = siteLocation(candidate, endpoint.origin);
+        if (loc.base !== endpoint.origin) {
+          throw cliDiagnostic(
+            "TS_SHARE_URL_INVALID",
+            "The --reuse-from site origin does not match the target Threadshare service URL.",
+            {
+              command: "site",
+              next: "Provide reuse site links or UUIDs hosted on the same Threadshare origin.",
+            },
+          );
+        }
+        if (!seenReuse.has(loc.id)) {
+          seenReuse.add(loc.id);
+          reuseSiteIds.push(loc.id);
+        }
+      }
+      check(
+        reuseSiteIds.length <= SITE_MAX_REUSE_SITES,
+        `Provide at most ${SITE_MAX_REUSE_SITES} --reuse-from site references`,
+      );
+    }
+
     if (options.dryRun) {
       return {
         json: true,
@@ -335,19 +387,83 @@ export async function runSiteCommand(action, reference, options = {}) {
     const base = `${endpoint.origin}/api/v1/sites`;
     const uploadResponse = await request(`${base}/uploads`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(reuseSiteIds.length > 0
+          ? { [SITE_REUSE_HEADER]: reuseSiteIds.join(",") }
+          : {}),
+      },
       body: JSON.stringify(declaration),
     });
     await rejectKnownFailure(uploadResponse);
     const upload = await readDocumentJson(uploadResponse);
     check(UUID.test(upload.id) && /^[A-Za-z0-9_-]{43}$/.test(upload.uploadToken), "Invalid upload response");
     const authorization = `Bearer ${upload.uploadToken}`;
+
+    let missingSet = null;
+    if (Array.isArray(upload.missingSha256s)) {
+      check(
+        upload.missingSha256s.every((item) => typeof item === "string" && DIGEST.test(item)),
+        "Invalid missingSha256s in upload response",
+      );
+      missingSet = new Set(upload.missingSha256s);
+    }
+
+    const pendingItems = [];
     for (const [digest, data] of blobs) {
+      if (missingSet !== null && !missingSet.has(digest)) continue;
       const type = declaration.files.find((item) => item.sha256 === digest).contentType;
-      const response = await request(`${base}/${upload.id}/uploads/blobs/${digest}`, {
+      pendingItems.push({ sha256: digest, bytes: data, contentType: type });
+    }
+
+    const serverBundleMaxBytes =
+      Number.isSafeInteger(upload.bundleMaxBytes) && upload.bundleMaxBytes > 0
+        ? upload.bundleMaxBytes
+        : 0;
+    const serverBundleMaxEntries =
+      Number.isSafeInteger(upload.bundleMaxEntries) && upload.bundleMaxEntries > 0
+        ? Math.min(SITE_LIMITS.files, upload.bundleMaxEntries)
+        : SITE_LIMITS.files;
+    let singlesToUpload = pendingItems;
+    if (serverBundleMaxBytes > 0 && pendingItems.length > 0) {
+      const partitioned = partitionSiteBlobsForBundles(
+        pendingItems,
+        SITE_BUNDLE_CLIENT_TARGET_BYTES,
+        serverBundleMaxBytes,
+        serverBundleMaxEntries,
+      );
+      singlesToUpload = partitioned.singles;
+      for (const bundleEntries of partitioned.bundles) {
+        const rawBundle = encodeSiteBlobBundle(
+          bundleEntries,
+          serverBundleMaxBytes,
+          serverBundleMaxEntries,
+        );
+        const gzBundle = await compressGzipBytes(rawBundle);
+        const useGzip = gzBundle.byteLength < rawBundle.byteLength;
+        const response = await request(`${base}/${upload.id}/uploads/bundle`, {
+          method: "PUT",
+          headers: {
+            authorization,
+            "content-type": useGzip
+              ? SITE_BUNDLE_GZIP_CONTENT_TYPE
+              : SITE_BUNDLE_CONTENT_TYPE,
+          },
+          body: useGzip ? gzBundle : rawBundle,
+        });
+        await rejectKnownFailure(response);
+        check(
+          response.status === 204,
+          `Site bundle upload failed (${response.status}); no publication was attempted`,
+        );
+      }
+    }
+
+    for (const item of singlesToUpload) {
+      const response = await request(`${base}/${upload.id}/uploads/blobs/${item.sha256}`, {
         method: "PUT",
-        headers: { authorization, "content-type": type },
-        body: data,
+        headers: { authorization, "content-type": item.contentType },
+        body: item.bytes,
       });
       await rejectKnownFailure(response);
       check(response.status === 204, `Site blob upload failed (${response.status}); no publication was attempted`);

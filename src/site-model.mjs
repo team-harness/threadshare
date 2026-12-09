@@ -1,13 +1,23 @@
 import { DIGEST, UUID, bytes, check, exactKeys, sha256 } from "./document-model.mjs";
 export { DIGEST, UUID, bytes, check, exactKeys, sha256 };
 
+export const CASE_INSENSITIVE_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const SITE_RENDERER = "site-renderer@1";
 export const SITE_LIMITS = Object.freeze({
   file: 32 * 1024 * 1024,
   total: 64 * 1024 * 1024,
-  files: 128,
+  files: 512,
   depth: 8,
 });
+export const SITE_BUNDLE_MAGIC = new Uint8Array([0x54, 0x53, 0x42, 0x31]);
+export const SITE_BUNDLE_CONTENT_TYPE =
+  "application/vnd.threadshare-site-bundle.v1";
+export const SITE_BUNDLE_GZIP_CONTENT_TYPE = `${SITE_BUNDLE_CONTENT_TYPE}+gzip`;
+export const SITE_BUNDLE_MAX_RAW_BYTES = 16 * 1024 * 1024;
+export const SITE_BUNDLE_CLIENT_TARGET_BYTES = Math.floor(3.5 * 1024 * 1024);
+export const SITE_REUSE_HEADER = "x-threadshare-reuse-sites";
+export const SITE_MAX_REUSE_SITES = 8;
 export const SITE_AGENT_SCAN_BUDGET = 4 * 1024 * 1024;
 export const SITE_AGENT_MAX_HTML_PAGES = 32;
 export const SITE_AGENT_MAX_PAGE_SCAN_CHARS = 256 * 1024;
@@ -706,4 +716,207 @@ export function formatSiteAgentReport({
     }
   }
   return `${lines.join("\n")}\n`;
+}
+
+export function encodeSiteBlobBundle(
+  entries,
+  maxRawBytes = SITE_BUNDLE_MAX_RAW_BYTES,
+  maxEntries = SITE_LIMITS.files,
+) {
+  const entryCap = Math.max(1, Math.min(SITE_LIMITS.files, maxEntries));
+  check(
+    Array.isArray(entries) && entries.length >= 1 && entries.length <= entryCap,
+    `Site blob bundle must contain 1–${entryCap} blobs`,
+  );
+  let totalBytes = 8;
+  const seen = new Set();
+  const normalized = entries.map((entry) => {
+    check(
+      entry &&
+        typeof entry === "object" &&
+        typeof entry.sha256 === "string" &&
+        DIGEST.test(entry.sha256),
+      "Invalid blob digest in site bundle",
+    );
+    check(!seen.has(entry.sha256), "Duplicate blob digest in site bundle");
+    seen.add(entry.sha256);
+    const digestBytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      digestBytes[i] = Number.parseInt(entry.sha256.slice(i * 2, i * 2 + 2), 16);
+    }
+    const raw =
+      entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
+    check(
+      raw.byteLength >= 1 && raw.byteLength <= SITE_LIMITS.file,
+      "Invalid blob size in site bundle",
+      raw.byteLength > SITE_LIMITS.file ? 413 : 400,
+    );
+    totalBytes += 36 + raw.byteLength;
+    return { digestBytes, raw };
+  });
+  check(totalBytes <= maxRawBytes, "Site blob bundle exceeds size limit", 413);
+
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer);
+  out.set(SITE_BUNDLE_MAGIC, 0);
+  view.setUint32(4, normalized.length, false);
+  let offset = 8;
+  for (const { digestBytes, raw } of normalized) {
+    out.set(digestBytes, offset);
+    view.setUint32(offset + 32, raw.byteLength, false);
+    out.set(raw, offset + 36);
+    offset += 36 + raw.byteLength;
+  }
+  return out;
+}
+
+export function decodeSiteBlobBundle(
+  input,
+  maxRawBytes = SITE_BUNDLE_MAX_RAW_BYTES,
+  maxEntries = SITE_LIMITS.files,
+) {
+  const entryCap = Math.max(1, Math.min(SITE_LIMITS.files, maxEntries));
+  const data = input instanceof Uint8Array ? input : new Uint8Array(input);
+  check(data.byteLength >= 8, "Malformed site blob bundle");
+  check(data.byteLength <= maxRawBytes, "Site blob bundle exceeds size limit", 413);
+  for (let i = 0; i < 4; i++) {
+    check(data[i] === SITE_BUNDLE_MAGIC[i], "Invalid site blob bundle magic");
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const count = view.getUint32(4, false);
+  check(
+    count >= 1 && count <= entryCap,
+    `Site blob bundle must contain 1–${entryCap} blobs`,
+  );
+  const entries = [];
+  const seen = new Set();
+  let offset = 8;
+  for (let i = 0; i < count; i++) {
+    check(offset + 36 <= data.byteLength, "Truncated site blob bundle header");
+    let digest = "";
+    for (let k = 0; k < 32; k++) {
+      digest += data[offset + k].toString(16).padStart(2, "0");
+    }
+    check(!seen.has(digest), "Duplicate blob digest in site bundle");
+    seen.add(digest);
+    const len = view.getUint32(offset + 32, false);
+    check(
+      len >= 1 && len <= SITE_LIMITS.file,
+      "Invalid blob size in site bundle",
+      len > SITE_LIMITS.file ? 413 : 400,
+    );
+    check(
+      offset + 36 + len <= data.byteLength,
+      "Truncated site blob bundle payload",
+    );
+    entries.push({
+      sha256: digest,
+      bytes: data.subarray(offset + 36, offset + 36 + len),
+    });
+    offset += 36 + len;
+  }
+  check(offset === data.byteLength, "Trailing bytes in site blob bundle");
+  return entries;
+}
+
+export async function compressGzipBytes(input) {
+  const raw = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const compressedStream = new Blob([raw])
+    .stream()
+    .pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(compressedStream).arrayBuffer());
+}
+
+export async function decompressGzipBounded(
+  input,
+  maxBytes = SITE_BUNDLE_MAX_RAW_BYTES,
+) {
+  const compressed = input instanceof Uint8Array ? input : new Uint8Array(input);
+  check(compressed.byteLength > 0, "Empty gzip site bundle");
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  let writeError = null;
+  let abortedEarly = false;
+  const writeTask = (async () => {
+    try {
+      await writer.write(compressed);
+      await writer.close();
+    } catch (error) {
+      if (!abortedEarly) writeError = error;
+    }
+  })();
+  const chunks = [];
+  const reader = ds.readable.getReader();
+  let total = 0;
+  try {
+    for (;;) {
+      let step;
+      try {
+        step = await reader.read();
+      } catch {
+        abortedEarly = true;
+        await writer.abort().catch(() => {});
+        check(false, "Invalid gzip site bundle", 400);
+      }
+      if (step.done) break;
+      total += step.value.byteLength;
+      if (total > maxBytes) {
+        abortedEarly = true;
+        await Promise.allSettled([reader.cancel(), writer.abort()]);
+        check(false, "Decompressed site bundle exceeds size limit", 413);
+      }
+      chunks.push(step.value);
+    }
+  } finally {
+    reader.releaseLock();
+    await writeTask;
+    try {
+      writer.releaseLock();
+    } catch {
+      /* Stream already closed or errored. */
+    }
+  }
+  check(writeError === null, "Invalid gzip site bundle", 400);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+export function partitionSiteBlobsForBundles(
+  items,
+  targetBundleBytes = SITE_BUNDLE_CLIENT_TARGET_BYTES,
+  serverBundleMaxBytes = SITE_BUNDLE_MAX_RAW_BYTES,
+  serverBundleMaxEntries = SITE_LIMITS.files,
+) {
+  const byteCap = Math.max(1, Math.min(targetBundleBytes, serverBundleMaxBytes));
+  const entryCap = Math.max(1, Math.min(SITE_LIMITS.files, serverBundleMaxEntries));
+  const bundles = [];
+  const singles = [];
+  let current = [];
+  let currentBytes = 8;
+  for (const item of items) {
+    const raw =
+      item.bytes instanceof Uint8Array ? item.bytes : new Uint8Array(item.bytes);
+    const entryCost = 36 + raw.byteLength;
+    if (8 + entryCost > byteCap) {
+      singles.push(item);
+      continue;
+    }
+    if (
+      current.length > 0 &&
+      (current.length >= entryCap || currentBytes + entryCost > byteCap)
+    ) {
+      bundles.push(current);
+      current = [];
+      currentBytes = 8;
+    }
+    current.push(item);
+    currentBytes += entryCost;
+  }
+  if (current.length > 0) bundles.push(current);
+  return { bundles, singles };
 }

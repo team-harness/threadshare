@@ -1,12 +1,21 @@
 import { selectAgentTranscript } from "./agent-transcript.mjs";
 import {
+  CASE_INSENSITIVE_UUID,
   DIGEST,
   SITE_AGENT_EXPORT_LIMIT,
   SITE_AGENT_PAGE_SLICE_BYTES,
+  SITE_BUNDLE_CONTENT_TYPE,
+  SITE_BUNDLE_GZIP_CONTENT_TYPE,
+  SITE_BUNDLE_MAX_RAW_BYTES,
+  SITE_LIMITS,
+  SITE_MAX_REUSE_SITES,
   SITE_RENDERER,
+  SITE_REUSE_HEADER,
   UUID,
   check,
   collectSiteAgentMetadata,
+  decodeSiteBlobBundle,
+  decompressGzipBounded,
   exactKeys,
   findDirectoryIndex,
   formatSiteAgentReport,
@@ -24,6 +33,10 @@ import {
 } from "./site-model.mjs";
 
 const JSON_TYPE = "application/json; charset=utf-8";
+const SITE_DECLARATION_JSON_LIMIT = 1024 * 1024;
+const SITE_STORAGE_BATCH_SIZE = 12;
+const SITE_REUSE_COPY_CONCURRENCY = 8;
+const SITE_REUSE_COPY_MAX_INFLIGHT_BYTES = 16 * 1024 * 1024;
 const PUBLISH_COMPLETION_WINDOW_MS = 300_000;
 const STALE_PUBLISH_RECOVERY_MS = 3_600_000;
 const BASE_HEADERS = {
@@ -332,7 +345,14 @@ async function jsonBody(request, limit = 262144) {
 function validateSiteDeclaration(value) {
   exactKeys(
     value,
-    ["title", "entry", "files", "expiresInSeconds", "revokeTokenSha256"],
+    [
+      "title",
+      "entry",
+      "files",
+      "expiresInSeconds",
+      "revokeTokenSha256",
+      "reuseFromSiteIds",
+    ],
     ["title", "entry", "files"],
   );
   check(
@@ -357,7 +377,76 @@ function validateSiteDeclaration(value) {
       "Invalid revoke digest",
     );
   }
+  if (value.reuseFromSiteIds !== undefined) {
+    check(
+      Array.isArray(value.reuseFromSiteIds) &&
+        value.reuseFromSiteIds.length <= SITE_MAX_REUSE_SITES &&
+        value.reuseFromSiteIds.every(
+          (item) => typeof item === "string" && CASE_INSENSITIVE_UUID.test(item),
+        ),
+      `reuseFromSiteIds must be an array of at most ${SITE_MAX_REUSE_SITES} site UUIDs`,
+    );
+  }
   return value;
+}
+
+function parseReuseSiteIds(request, declaration) {
+  const seen = new Set();
+  const addId = (raw) => {
+    check(
+      typeof raw === "string" && CASE_INSENSITIVE_UUID.test(raw),
+      "Invalid reuse site UUID",
+    );
+    seen.add(raw.toLowerCase());
+  };
+  const headerRaw = request.headers.get(SITE_REUSE_HEADER);
+  if (headerRaw !== null && headerRaw.trim() !== "") {
+    const tokens = headerRaw
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    check(
+      tokens.length <= SITE_MAX_REUSE_SITES,
+      `At most ${SITE_MAX_REUSE_SITES} reuse site UUIDs may be supplied`,
+    );
+    for (const token of tokens) addId(token);
+  }
+  if (Array.isArray(declaration.reuseFromSiteIds)) {
+    for (const item of declaration.reuseFromSiteIds) addId(item);
+  }
+  check(
+    seen.size <= SITE_MAX_REUSE_SITES,
+    `At most ${SITE_MAX_REUSE_SITES} reuse site UUIDs may be supplied`,
+  );
+  return [...seen];
+}
+
+function parseBundleEncoding(request) {
+  const rawType = (request.headers.get("content-type") ?? "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  const isGzipType = rawType === SITE_BUNDLE_GZIP_CONTENT_TYPE;
+  const isPlainType = rawType === SITE_BUNDLE_CONTENT_TYPE;
+  check(
+    isGzipType || isPlainType,
+    `Use ${SITE_BUNDLE_CONTENT_TYPE} or ${SITE_BUNDLE_GZIP_CONTENT_TYPE}`,
+    415,
+  );
+  const rawEncoding = (request.headers.get("content-encoding") ?? "")
+    .trim()
+    .toLowerCase();
+  check(
+    rawEncoding === "" || rawEncoding === "identity" || rawEncoding === "gzip",
+    "Unsupported bundle content-encoding",
+    415,
+  );
+  check(
+    !(isGzipType && rawEncoding === "gzip"),
+    "Unsupported double-gzip bundle encoding",
+    415,
+  );
+  return { gzipped: isGzipType || rawEncoding === "gzip" };
 }
 
 async function authorize(request, digest) {
@@ -387,27 +476,72 @@ export function createSiteService(
   { now = Date.now, logger = console } = {},
 ) {
   const readJson = async (key) => decode(await store.get(key));
+  const storeHead = async (key) =>
+    typeof store.head === "function"
+      ? Boolean(await store.head(key))
+      : (await store.get(key)) !== null;
+  const storeCopy = async (sourceKey, targetKey, contentType) => {
+    if (typeof store.copy === "function") {
+      return Boolean(await store.copy(sourceKey, targetKey, contentType));
+    }
+    const raw = await store.get(sourceKey);
+    if (raw === null) return false;
+    return Boolean(await store.create(targetKey, raw, contentType));
+  };
 
-  async function rejectLateWrite(id, key) {
-    if (!(await store.get(keyFor(id, "revoked.json")))) return;
+  async function deleteKeysBatched(keys) {
+    const uniqueKeys = [...new Set(Array.isArray(keys) ? keys : [keys])];
+    let firstError = null;
+    for (
+      let offset = 0;
+      offset < uniqueKeys.length;
+      offset += SITE_STORAGE_BATCH_SIZE
+    ) {
+      const batch = uniqueKeys.slice(offset, offset + SITE_STORAGE_BATCH_SIZE);
+      const outcomes = await Promise.allSettled(
+        batch.map((key) => store.delete(key)),
+      );
+      if (!firstError) {
+        const rejected = outcomes.find((item) => item.status === "rejected");
+        if (rejected) firstError = rejected.reason;
+      }
+    }
+    if (firstError) throw firstError;
+  }
+
+  async function rejectLateWrite(id, keys) {
+    if (!(await storeHead(keyFor(id, "revoked.json")))) return;
     await store.create(maintenanceKeyFor(id), "{}", JSON_TYPE);
-    await store.delete(key);
+    await deleteKeysBatched(keys);
     return missing();
   }
 
-  async function available(id) {
-    if (await store.get(keyFor(id, "revoked.json"))) return missing();
-    const site = await readJson(keyFor(id, "site.json"));
-    if (!site || (site.expiresAt && Date.parse(site.expiresAt) <= now())) {
-      return missing();
+  async function availableOrNull(id) {
+    if (!UUID.test(id ?? "")) return null;
+    const [revoked, site] = await Promise.all([
+      storeHead(keyFor(id, "revoked.json")),
+      readJson(keyFor(id, "site.json")),
+    ]);
+    if (revoked || !site || (site.expiresAt && Date.parse(site.expiresAt) <= now())) {
+      return null;
     }
     return site;
   }
 
+  async function available(id) {
+    const site = await availableOrNull(id);
+    if (!site) return missing();
+    return site;
+  }
+
   async function draft(id, request) {
-    if (await store.get(keyFor(id, "revoked.json"))) return missing();
-    const upload = await readJson(keyFor(id, "upload.json"));
+    const [revoked, upload, finalized] = await Promise.all([
+      storeHead(keyFor(id, "revoked.json")),
+      readJson(keyFor(id, "upload.json")),
+      readJson(keyFor(id, "finalized.json")),
+    ]);
     if (
+      revoked ||
       !upload ||
       upload.kind !== "site" ||
       !(await authorize(request, upload.uploadTokenSha256))
@@ -419,7 +553,6 @@ export function createSiteService(
       "Upload expired; create a new upload",
       410,
     );
-    const finalized = await readJson(keyFor(id, "finalized.json"));
     check(
       !finalized || finalized.state === "published",
       "Upload expired; create a new upload",
@@ -662,19 +795,24 @@ export function createSiteService(
       const tail = route[2];
 
       if (id === "uploads" && tail === "" && request.method === "POST") {
-        const declaration = validateSiteDeclaration(await jsonBody(request));
+        const declaration = validateSiteDeclaration(
+          await jsonBody(request, SITE_DECLARATION_JSON_LIMIT),
+        );
+        const reuseIds = parseReuseSiteIds(request, declaration);
+        const { reuseFromSiteIds: _ignoredReuseIds, ...persistedDeclaration } =
+          declaration;
         const newId = crypto.randomUUID();
         const token = newToken();
         const at = now();
         const upload = {
           kind: "site",
-          ...declaration,
+          ...persistedDeclaration,
           id: newId,
           createdAt: new Date(at).toISOString(),
           uploadExpiresAt: new Date(at + 3600000).toISOString(),
           uploadTokenSha256: await sha256(token),
-          expiresAt: declaration.expiresInSeconds
-            ? new Date(at + declaration.expiresInSeconds * 1000).toISOString()
+          expiresAt: persistedDeclaration.expiresInSeconds
+            ? new Date(at + persistedDeclaration.expiresInSeconds * 1000).toISOString()
             : null,
         };
         check(
@@ -687,14 +825,323 @@ export function createSiteService(
           409,
         );
         await store.create(maintenanceKeyFor(newId), "{}", JSON_TYPE);
+
+        const requiredByDigest = new Map();
+        for (const item of persistedDeclaration.files) {
+          let entry = requiredByDigest.get(item.sha256);
+          if (!entry) {
+            entry = {
+              bytes: item.bytes,
+              primaryType: item.contentType,
+              types: new Set(),
+            };
+            requiredByDigest.set(item.sha256, entry);
+          }
+          entry.types.add(item.contentType);
+        }
+
+        const maxBundleEntries =
+          Number.isInteger(store.maxBundleEntries) && store.maxBundleEntries >= 1
+            ? Math.min(SITE_LIMITS.files, store.maxBundleEntries)
+            : SITE_LIMITS.files;
+        const copiedDigests = new Set();
+        if (reuseIds.length > 0) {
+          const donorSites = (
+            await Promise.all(
+              reuseIds.map((donorId) =>
+                availableOrNull(donorId).catch(() => null),
+              ),
+            )
+          ).filter(Boolean);
+
+          const donorIndex = donorSites.map((donorSite) => {
+            const filesByDigest = new Map();
+            for (const file of donorSite.files ?? []) {
+              let meta = filesByDigest.get(file.sha256);
+              if (!meta) {
+                meta = { bytes: file.bytes, types: new Set(), hasText: false };
+                filesByDigest.set(file.sha256, meta);
+              }
+              meta.types.add(file.contentType);
+              if (isTextSiteContentType(file.contentType)) meta.hasText = true;
+            }
+            return { id: donorSite.id, filesByDigest };
+          });
+
+          const donorsByDigest = new Map();
+          for (const [digest, reqInfo] of requiredByDigest) {
+            const matchingDonors = [];
+            for (const donor of donorIndex) {
+              const srcMeta = donor.filesByDigest.get(digest);
+              if (!srcMeta || srcMeta.bytes !== reqInfo.bytes) continue;
+              const typesCompatible = [...reqInfo.types].every(
+                (reqType) =>
+                  srcMeta.types.has(reqType) ||
+                  (isTextSiteContentType(reqType) && srcMeta.hasText),
+              );
+              if (typesCompatible) matchingDonors.push(donor.id);
+            }
+            if (matchingDonors.length > 0) {
+              donorsByDigest.set(digest, matchingDonors);
+            }
+          }
+
+          const maxReuseCopyAttempts =
+            Number.isInteger(store.maxReuseCopies) && store.maxReuseCopies >= 0
+              ? store.maxReuseCopies
+              : SITE_LIMITS.files * 2;
+          const maxReuseConcurrency =
+            Number.isInteger(store.maxReuseConcurrency) &&
+            store.maxReuseConcurrency >= 1
+              ? store.maxReuseConcurrency
+              : SITE_REUSE_COPY_CONCURRENCY;
+          const maxReuseInflightBytes =
+            Number.isInteger(store.maxReuseInflightBytes) &&
+            store.maxReuseInflightBytes >= 1
+              ? store.maxReuseInflightBytes
+              : SITE_REUSE_COPY_MAX_INFLIGHT_BYTES;
+          let copyAttempts = 0;
+          let rollbackFailed = false;
+          let rollbackError = null;
+          const copiedByDonor = new Map();
+          const copyQueue = [...donorsByDigest.entries()].sort(
+            ([leftDigest], [rightDigest]) =>
+              requiredByDigest.get(rightDigest).bytes -
+              requiredByDigest.get(leftDigest).bytes,
+          );
+
+          let inflightCount = 0;
+          let inflightBytes = 0;
+          let queueIndex = 0;
+          const activeTasks = new Set();
+          let notifySlotFreed = null;
+
+          const runCopyItem = async (digest, donorIds) => {
+            const reqInfo = requiredByDigest.get(digest);
+            const targetKey = keyFor(newId, `blobs/${digest}`);
+            for (const donorId of donorIds) {
+              if (rollbackFailed || copyAttempts >= maxReuseCopyAttempts) {
+                break;
+              }
+              copyAttempts += 1;
+              try {
+                const ok = await storeCopy(
+                  keyFor(donorId, `blobs/${digest}`),
+                  targetKey,
+                  reqInfo.primaryType,
+                );
+                if (ok) {
+                  copiedDigests.add(digest);
+                  let list = copiedByDonor.get(donorId);
+                  if (!list) {
+                    list = [];
+                    copiedByDonor.set(donorId, list);
+                  }
+                  list.push({ digest, targetKey });
+                  break;
+                }
+              } catch (copyErr) {
+                // An exception (e.g. client timeout while remote CopyObject is still in flight) leaves targetKey
+                // write timing uncertain: a late remote commit could land after delete(targetKey). Fail closed by
+                // poisoning the draft and refusing to issue an uploadToken; sweepSites will purge any late object.
+                rollbackFailed = true;
+                rollbackError = copyErr;
+                await store.delete(targetKey).catch(() => {});
+                break;
+              }
+            }
+          };
+
+          while (
+            queueIndex < copyQueue.length &&
+            !rollbackFailed &&
+            copyAttempts < maxReuseCopyAttempts
+          ) {
+            const [digest, donorIds] = copyQueue[queueIndex];
+            const itemBytes = requiredByDigest.get(digest).bytes;
+            const fitsBudget =
+              inflightCount < maxReuseConcurrency &&
+              (inflightCount === 0 ||
+                inflightBytes + itemBytes <= maxReuseInflightBytes);
+            if (!fitsBudget) {
+              await new Promise((resolve) => {
+                notifySlotFreed = resolve;
+              });
+              continue;
+            }
+            queueIndex += 1;
+            inflightCount += 1;
+            inflightBytes += itemBytes;
+            let task;
+            task = runCopyItem(digest, donorIds).finally(() => {
+              inflightCount -= 1;
+              inflightBytes -= itemBytes;
+              activeTasks.delete(task);
+              if (notifySlotFreed) {
+                const wake = notifySlotFreed;
+                notifySlotFreed = null;
+                wake();
+              }
+            });
+            activeTasks.add(task);
+          }
+          if (activeTasks.size > 0) {
+            const outcomes = await Promise.allSettled(activeTasks);
+            if (!rollbackFailed) {
+              const rejected = outcomes.find(
+                (outcome) => outcome.status === "rejected",
+              );
+              if (rejected) {
+                rollbackFailed = true;
+                rollbackError = rejected.reason;
+              }
+            }
+          }
+
+          if (!rollbackFailed && copiedByDonor.size > 0) {
+            const invalidatedTargetKeys = [];
+            await Promise.all(
+              [...copiedByDonor.entries()].map(async ([donorId, items]) => {
+                const stillLive = await availableOrNull(donorId).catch(
+                  () => null,
+                );
+                if (!stillLive) {
+                  for (const { digest, targetKey } of items) {
+                    copiedDigests.delete(digest);
+                    invalidatedTargetKeys.push(targetKey);
+                  }
+                }
+              }),
+            );
+            if (invalidatedTargetKeys.length > 0) {
+              try {
+                await deleteKeysBatched(invalidatedTargetKeys);
+              } catch (deleteErr) {
+                rollbackFailed = true;
+                rollbackError = deleteErr;
+              }
+            }
+          }
+
+          if (rollbackFailed) {
+            await store
+              .create(
+                keyFor(newId, "revoked.json"),
+                JSON.stringify({ revokedAt: new Date(now()).toISOString() }),
+                JSON_TYPE,
+              )
+              .catch(() => {});
+            throw (
+              rollbackError ??
+              new Error("Unable to roll back invalidated reuse copies")
+            );
+          }
+        }
+
+        const missingSha256s = [...requiredByDigest.keys()].filter(
+          (digest) => !copiedDigests.has(digest),
+        );
         return reply(201, {
           id: newId,
           uploadToken: token,
           uploadExpiresAt: upload.uploadExpiresAt,
+          missingSha256s,
+          bundleMaxBytes: SITE_BUNDLE_MAX_RAW_BYTES,
+          bundleMaxEntries: maxBundleEntries,
         });
       }
 
       if (!UUID.test(id ?? "")) return missing();
+
+      if (request.method === "PUT" && tail === "/uploads/bundle") {
+        const upload = await draft(id, request);
+        const maxBundleEntries =
+          Number.isInteger(store.maxBundleEntries) && store.maxBundleEntries >= 1
+            ? Math.min(SITE_LIMITS.files, store.maxBundleEntries)
+            : SITE_LIMITS.files;
+        const { gzipped } = parseBundleEncoding(request);
+        const wireBytes = await boundedBody(request, SITE_BUNDLE_MAX_RAW_BYTES);
+        const rawBundle = gzipped
+          ? await decompressGzipBounded(wireBytes, SITE_BUNDLE_MAX_RAW_BYTES)
+          : wireBytes;
+        const entries = decodeSiteBlobBundle(
+          rawBundle,
+          SITE_BUNDLE_MAX_RAW_BYTES,
+          maxBundleEntries,
+        );
+
+        const declaredByDigest = new Map();
+        for (const item of upload.files) {
+          let list = declaredByDigest.get(item.sha256);
+          if (!list) {
+            list = [];
+            declaredByDigest.set(item.sha256, list);
+          }
+          list.push(item);
+        }
+
+        const validated = [];
+        for (const entry of entries) {
+          const matches = declaredByDigest.get(entry.sha256);
+          check(
+            matches && matches.length > 0,
+            "Site file blob was not declared",
+          );
+          const expectedBytes = matches[0].bytes;
+          check(
+            entry.bytes.byteLength === expectedBytes &&
+              (await sha256(entry.bytes)) === entry.sha256,
+            "Uploaded bytes do not match declaration",
+          );
+          const seenTypes = new Set();
+          for (const item of matches) {
+            if (seenTypes.has(item.contentType)) continue;
+            seenTypes.add(item.contentType);
+            verifySitePayloadBytes(entry.bytes, item.contentType);
+          }
+          validated.push({
+            digest: entry.sha256,
+            bytes: entry.bytes,
+            contentType: matches[0].contentType,
+          });
+        }
+
+        const attemptedKeys = [];
+        try {
+          for (
+            let offset = 0;
+            offset < validated.length;
+            offset += SITE_STORAGE_BATCH_SIZE
+          ) {
+            const batch = validated.slice(
+              offset,
+              offset + SITE_STORAGE_BATCH_SIZE,
+            );
+            await Promise.all(
+              batch.map(async (item) => {
+                const key = keyFor(id, `blobs/${item.digest}`);
+                attemptedKeys.push(key);
+                if (!(await store.create(key, item.bytes, item.contentType))) {
+                  const existing = await store.get(key);
+                  check(
+                    existing !== null &&
+                      (await sha256(existing)) === item.digest,
+                    "Uploaded object conflicts",
+                    409,
+                  );
+                }
+              }),
+            );
+          }
+        } catch (writeError) {
+          if (attemptedKeys.length > 0) {
+            await rejectLateWrite(id, attemptedKeys);
+          }
+          throw writeError;
+        }
+        await rejectLateWrite(id, attemptedKeys);
+        return reply(204);
+      }
 
       if (
         request.method === "PUT" &&
@@ -717,13 +1164,18 @@ export function createSiteService(
           verifySitePayloadBytes(data, item.contentType);
         }
         const key = keyFor(id, `blobs/${digest}`);
-        if (!(await store.create(key, data, matches[0].contentType))) {
-          const existing = await store.get(key);
-          check(
-            existing !== null && (await sha256(existing)) === digest,
-            "Uploaded object conflicts",
-            409,
-          );
+        try {
+          if (!(await store.create(key, data, matches[0].contentType))) {
+            const existing = await store.get(key);
+            check(
+              existing !== null && (await sha256(existing)) === digest,
+              "Uploaded object conflicts",
+              409,
+            );
+          }
+        } catch (writeError) {
+          await rejectLateWrite(id, key);
+          throw writeError;
         }
         await rejectLateWrite(id, key);
         return reply(204);
@@ -739,13 +1191,13 @@ export function createSiteService(
         const uniqueDigests = [
           ...new Set(upload.files.map((item) => item.sha256)),
         ];
-        for (let offset = 0; offset < uniqueDigests.length; offset += 6) {
-          const batch = uniqueDigests.slice(offset, offset + 6);
+        for (let offset = 0; offset < uniqueDigests.length; offset += 16) {
+          const batch = uniqueDigests.slice(offset, offset + 16);
           const present = await Promise.all(
-            batch.map((digest) => store.get(keyFor(id, `blobs/${digest}`))),
+            batch.map((digest) => storeHead(keyFor(id, `blobs/${digest}`))),
           );
           check(
-            present.every((item) => item !== null),
+            present.every(Boolean),
             "Site files are not fully uploaded",
             409,
           );
