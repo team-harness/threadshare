@@ -499,3 +499,119 @@ test("CLI batches blobs via PUT /uploads/bundle, skips unchanged blobs with --re
   assert.equal(requests.filter((r) => r.url.includes("/uploads/blobs/")).length, 1);
   assert.equal((await fetch(v4.url)).status, 200);
 });
+
+test("CLI sends raw TSB1 bundle when incompressible assets would inflate under gzip, rejects blank --reuse-from, and normalizes uppercase --reuse-from UUIDs", async (t) => {
+  const { randomBytes } = await import("node:crypto");
+  const { SITE_BUNDLE_CONTENT_TYPE, SITE_REUSE_HEADER } = await import("../src/site-model.mjs");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "site-cli-raw-tsb1-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const html = Buffer.from('<!doctype html><title>High Entropy</title><img src="noise.png">', "utf8");
+  const noisePng = Buffer.concat([png, randomBytes(16 * 1024)]);
+  await writeFile(path.join(dir, "index.html"), html);
+  await writeFile(path.join(dir, "noise.png"), noisePng);
+
+  // Exact raw TSB1 frame size for 2 entries: 8 + (36 + html.length) + (36 + noisePng.length)
+  const exactRawBundleBytes = 8 + 36 + html.length + 36 + noisePng.length;
+  const bundleRequests = [];
+  const reuseHeaders = [];
+  const service = createSiteService(memoryStore());
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rawBody = Buffer.concat(chunks);
+    if (req.url === "/api/v1/sites/uploads" && req.headers[SITE_REUSE_HEADER]) {
+      reuseHeaders.push(req.headers[SITE_REUSE_HEADER]);
+    }
+    if (req.url.endsWith("/uploads/bundle")) {
+      bundleRequests.push({
+        contentType: req.headers["content-type"],
+        bytes: rawBody.length,
+      });
+      if (rawBody.length > exactRawBundleBytes) {
+        res.writeHead(413, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Request is too large" }));
+        return;
+      }
+    }
+    const response = await service(
+      new Request(`http://127.0.0.1:${server.address().port}${req.url}`, {
+        method: req.method,
+        headers: req.headers,
+        ...(!["GET", "HEAD"].includes(req.method) ? { body: rawBody } : {}),
+      }),
+    );
+    let outBuf = Buffer.from(await response.arrayBuffer());
+    if (req.method === "POST" && req.url === "/api/v1/sites/uploads" && response.status === 201) {
+      const parsed = JSON.parse(outBuf.toString("utf8"));
+      parsed.bundleMaxBytes = exactRawBundleBytes;
+      outBuf = Buffer.from(JSON.stringify(parsed), "utf8");
+    }
+    res.writeHead(response.status, Object.fromEntries(response.headers));
+    res.end(outBuf);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  // 1) Incompressible bundle falls back to raw SITE_BUNDLE_CONTENT_TYPE with exactRawBundleBytes (no 413!)
+  const v1 = JSON.parse(
+    (
+      await exec(process.execPath, [
+        "bin/threadshare.mjs",
+        "site",
+        "share",
+        dir,
+        "--json",
+        "--url",
+        base,
+      ])
+    ).stdout,
+  );
+  assert.equal(bundleRequests.length, 1);
+  assert.equal(bundleRequests[0].contentType, SITE_BUNDLE_CONTENT_TYPE);
+  assert.equal(bundleRequests[0].bytes, exactRawBundleBytes);
+
+  // 2) Blank / comma-only --reuse-from fails fast with TS_USAGE_INVALID_VALUE
+  await assert.rejects(
+    exec(process.execPath, [
+      "bin/threadshare.mjs",
+      "site",
+      "share",
+      dir,
+      "--reuse-from",
+      " , ",
+      "--url",
+      base,
+      "--json",
+    ]),
+    (err) => {
+      assert.match(err.stderr, /TS_USAGE_INVALID_VALUE/);
+      assert.match(err.stderr, /Provide at least one --reuse-from site reference/);
+      return true;
+    },
+  );
+
+  // 3) Uppercase bare UUID and uppercase /api/v1/sites/<UUID> URL are accepted and normalized to lowercase
+  const upperId = v1.id.toUpperCase();
+  const v2 = JSON.parse(
+    (
+      await exec(process.execPath, [
+        "bin/threadshare.mjs",
+        "site",
+        "share",
+        dir,
+        "--reuse-from",
+        `${upperId}, ${base}/api/v1/sites/${upperId}`,
+        "--json",
+        "--url",
+        base,
+      ])
+    ).stdout,
+  );
+  assert.deepEqual(reuseHeaders, [v1.id]);
+  assert.equal((await fetch(v2.url)).status, 200);
+});

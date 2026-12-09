@@ -1,5 +1,6 @@
 import { selectAgentTranscript } from "./agent-transcript.mjs";
 import {
+  CASE_INSENSITIVE_UUID,
   DIGEST,
   SITE_AGENT_EXPORT_LIMIT,
   SITE_AGENT_PAGE_SLICE_BYTES,
@@ -13,6 +14,8 @@ import {
   UUID,
   check,
   collectSiteAgentMetadata,
+  decodeSiteBlobBundle,
+  decompressGzipBounded,
   exactKeys,
   findDirectoryIndex,
   formatSiteAgentReport,
@@ -23,110 +26,17 @@ import {
   resolveSiteTargetFile,
   sha256,
   siteEntryPath,
+  siteHtmlCsp,
   sitePrefix,
   validateSiteFilesDeclaration,
   verifySitePayloadBytes,
 } from "./site-model.mjs";
 
-const SITE_BUNDLE_MAGIC = new Uint8Array([0x54, 0x53, 0x42, 0x31]);
-
-function siteHtmlCsp(origin, prefix) {
-  const s = `${origin}${prefix}/`;
-  return `sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: ${s}; style-src 'unsafe-inline' data: blob: ${s}; img-src data: blob: ${s}; font-src data: blob: ${s}; media-src data: blob: ${s}; connect-src ${s}; frame-src 'self' blob: data: ${s}; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'`;
-}
-
-function decodeSiteBlobBundle(
-  input,
-  maxRawBytes = SITE_BUNDLE_MAX_RAW_BYTES,
-  maxEntries = SITE_LIMITS.files,
-) {
-  const entryCap = Math.max(1, Math.min(SITE_LIMITS.files, maxEntries));
-  const data = input instanceof Uint8Array ? input : new Uint8Array(input);
-  check(data.byteLength >= 8, "Malformed site blob bundle");
-  check(data.byteLength <= maxRawBytes, "Site blob bundle exceeds size limit", 413);
-  for (let i = 0; i < 4; i++) {
-    check(data[i] === SITE_BUNDLE_MAGIC[i], "Invalid site blob bundle magic");
-  }
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const count = view.getUint32(4, false);
-  check(
-    count >= 1 && count <= entryCap,
-    `Site blob bundle must contain 1–${entryCap} blobs`,
-  );
-  const entries = [];
-  const seen = new Set();
-  let offset = 8;
-  for (let i = 0; i < count; i++) {
-    check(offset + 36 <= data.byteLength, "Truncated site blob bundle header");
-    let digest = "";
-    for (let k = 0; k < 32; k++) {
-      digest += data[offset + k].toString(16).padStart(2, "0");
-    }
-    check(!seen.has(digest), "Duplicate blob digest in site bundle");
-    seen.add(digest);
-    const len = view.getUint32(offset + 32, false);
-    check(
-      len >= 1 && len <= SITE_LIMITS.file,
-      "Invalid blob size in site bundle",
-      len > SITE_LIMITS.file ? 413 : 400,
-    );
-    check(
-      offset + 36 + len <= data.byteLength,
-      "Truncated site blob bundle payload",
-    );
-    entries.push({
-      sha256: digest,
-      bytes: data.subarray(offset + 36, offset + 36 + len),
-    });
-    offset += 36 + len;
-  }
-  check(offset === data.byteLength, "Trailing bytes in site blob bundle");
-  return entries;
-}
-
-async function decompressGzipBounded(input, maxBytes = SITE_BUNDLE_MAX_RAW_BYTES) {
-  const compressed = input instanceof Uint8Array ? input : new Uint8Array(input);
-  check(compressed.byteLength > 0, "Empty gzip site bundle");
-  const ds = new DecompressionStream("gzip");
-  const writer = ds.writable.getWriter();
-  const writeTask = writer
-    .write(compressed)
-    .then(() => writer.close())
-    .catch(() => {});
-  const chunks = [];
-  const reader = ds.readable.getReader();
-  let total = 0;
-  try {
-    for (;;) {
-      let step;
-      try {
-        step = await reader.read();
-      } catch {
-        check(false, "Invalid gzip site bundle", 400);
-      }
-      if (step.done) break;
-      total += step.value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        check(false, "Decompressed site bundle exceeds size limit", 413);
-      }
-      chunks.push(step.value);
-    }
-  } finally {
-    reader.releaseLock();
-    await writeTask;
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
-
 const JSON_TYPE = "application/json; charset=utf-8";
 const SITE_DECLARATION_JSON_LIMIT = 1024 * 1024;
+const SITE_STORAGE_BATCH_SIZE = 12;
+const SITE_REUSE_COPY_CONCURRENCY = 8;
+const SITE_REUSE_COPY_MAX_INFLIGHT_BYTES = 16 * 1024 * 1024;
 const PUBLISH_COMPLETION_WINDOW_MS = 300_000;
 const STALE_PUBLISH_RECOVERY_MS = 3_600_000;
 const BASE_HEADERS = {
@@ -432,9 +342,6 @@ async function jsonBody(request, limit = 262144) {
   }
 }
 
-const CASE_INSENSITIVE_UUID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
 function validateSiteDeclaration(value) {
   exactKeys(
     value,
@@ -534,6 +441,11 @@ function parseBundleEncoding(request) {
     "Unsupported bundle content-encoding",
     415,
   );
+  check(
+    !(isGzipType && rawEncoding === "gzip"),
+    "Unsupported double-gzip bundle encoding",
+    415,
+  );
   return { gzipped: isGzipType || rawEncoding === "gzip" };
 }
 
@@ -577,11 +489,30 @@ export function createSiteService(
     return Boolean(await store.create(targetKey, raw, contentType));
   };
 
+  async function deleteKeysBatched(keys) {
+    const uniqueKeys = [...new Set(Array.isArray(keys) ? keys : [keys])];
+    let firstError = null;
+    for (
+      let offset = 0;
+      offset < uniqueKeys.length;
+      offset += SITE_STORAGE_BATCH_SIZE
+    ) {
+      const batch = uniqueKeys.slice(offset, offset + SITE_STORAGE_BATCH_SIZE);
+      const outcomes = await Promise.allSettled(
+        batch.map((key) => store.delete(key)),
+      );
+      if (!firstError) {
+        const rejected = outcomes.find((item) => item.status === "rejected");
+        if (rejected) firstError = rejected.reason;
+      }
+    }
+    if (firstError) throw firstError;
+  }
+
   async function rejectLateWrite(id, keys) {
     if (!(await storeHead(keyFor(id, "revoked.json")))) return;
     await store.create(maintenanceKeyFor(id), "{}", JSON_TYPE);
-    const list = Array.isArray(keys) ? keys : [keys];
-    await Promise.all(list.map((key) => store.delete(key)));
+    await deleteKeysBatched(keys);
     return missing();
   }
 
@@ -959,6 +890,16 @@ export function createSiteService(
             Number.isInteger(store.maxReuseCopies) && store.maxReuseCopies >= 0
               ? store.maxReuseCopies
               : SITE_LIMITS.files * 2;
+          const maxReuseConcurrency =
+            Number.isInteger(store.maxReuseConcurrency) &&
+            store.maxReuseConcurrency >= 1
+              ? store.maxReuseConcurrency
+              : SITE_REUSE_COPY_CONCURRENCY;
+          const maxReuseInflightBytes =
+            Number.isInteger(store.maxReuseInflightBytes) &&
+            store.maxReuseInflightBytes >= 1
+              ? store.maxReuseInflightBytes
+              : SITE_REUSE_COPY_MAX_INFLIGHT_BYTES;
           let copyAttempts = 0;
           let rollbackFailed = false;
           let rollbackError = null;
@@ -968,69 +909,118 @@ export function createSiteService(
               requiredByDigest.get(rightDigest).bytes -
               requiredByDigest.get(leftDigest).bytes,
           );
-          for (let offset = 0; offset < copyQueue.length; offset += 12) {
-            if (rollbackFailed || copyAttempts >= maxReuseCopyAttempts) break;
-            const batch = copyQueue.slice(offset, offset + 12);
-            await Promise.all(
-              batch.map(async ([digest, donorIds]) => {
-                const reqInfo = requiredByDigest.get(digest);
-                const targetKey = keyFor(newId, `blobs/${digest}`);
-                for (const donorId of donorIds) {
-                  if (rollbackFailed || copyAttempts >= maxReuseCopyAttempts) {
-                    break;
+
+          let inflightCount = 0;
+          let inflightBytes = 0;
+          let queueIndex = 0;
+          const activeTasks = new Set();
+          let notifySlotFreed = null;
+
+          const runCopyItem = async (digest, donorIds) => {
+            const reqInfo = requiredByDigest.get(digest);
+            const targetKey = keyFor(newId, `blobs/${digest}`);
+            for (const donorId of donorIds) {
+              if (rollbackFailed || copyAttempts >= maxReuseCopyAttempts) {
+                break;
+              }
+              copyAttempts += 1;
+              try {
+                const ok = await storeCopy(
+                  keyFor(donorId, `blobs/${digest}`),
+                  targetKey,
+                  reqInfo.primaryType,
+                );
+                if (ok) {
+                  copiedDigests.add(digest);
+                  let list = copiedByDonor.get(donorId);
+                  if (!list) {
+                    list = [];
+                    copiedByDonor.set(donorId, list);
                   }
-                  copyAttempts += 1;
-                  try {
-                    const ok = await storeCopy(
-                      keyFor(donorId, `blobs/${digest}`),
-                      targetKey,
-                      reqInfo.primaryType,
-                    );
-                    if (ok) {
-                      copiedDigests.add(digest);
-                      let list = copiedByDonor.get(donorId);
-                      if (!list) {
-                        list = [];
-                        copiedByDonor.set(donorId, list);
-                      }
-                      list.push({ digest, targetKey });
-                      break;
-                    }
-                  } catch (copyErr) {
-                    // An exception (e.g. client timeout while remote CopyObject is still in flight) leaves targetKey
-                    // write timing uncertain: a late remote commit could land after delete(targetKey). Fail closed by
-                    // poisoning the draft and refusing to issue an uploadToken; sweepSites will purge any late object.
-                    rollbackFailed = true;
-                    rollbackError = copyErr;
-                    await store.delete(targetKey).catch(() => {});
-                    break;
-                  }
+                  list.push({ digest, targetKey });
+                  break;
                 }
-              }),
-            );
+              } catch (copyErr) {
+                // An exception (e.g. client timeout while remote CopyObject is still in flight) leaves targetKey
+                // write timing uncertain: a late remote commit could land after delete(targetKey). Fail closed by
+                // poisoning the draft and refusing to issue an uploadToken; sweepSites will purge any late object.
+                rollbackFailed = true;
+                rollbackError = copyErr;
+                await store.delete(targetKey).catch(() => {});
+                break;
+              }
+            }
+          };
+
+          while (
+            queueIndex < copyQueue.length &&
+            !rollbackFailed &&
+            copyAttempts < maxReuseCopyAttempts
+          ) {
+            const [digest, donorIds] = copyQueue[queueIndex];
+            const itemBytes = requiredByDigest.get(digest).bytes;
+            const fitsBudget =
+              inflightCount < maxReuseConcurrency &&
+              (inflightCount === 0 ||
+                inflightBytes + itemBytes <= maxReuseInflightBytes);
+            if (!fitsBudget) {
+              await new Promise((resolve) => {
+                notifySlotFreed = resolve;
+              });
+              continue;
+            }
+            queueIndex += 1;
+            inflightCount += 1;
+            inflightBytes += itemBytes;
+            let task;
+            task = runCopyItem(digest, donorIds).finally(() => {
+              inflightCount -= 1;
+              inflightBytes -= itemBytes;
+              activeTasks.delete(task);
+              if (notifySlotFreed) {
+                const wake = notifySlotFreed;
+                notifySlotFreed = null;
+                wake();
+              }
+            });
+            activeTasks.add(task);
+          }
+          if (activeTasks.size > 0) {
+            const outcomes = await Promise.allSettled(activeTasks);
+            if (!rollbackFailed) {
+              const rejected = outcomes.find(
+                (outcome) => outcome.status === "rejected",
+              );
+              if (rejected) {
+                rollbackFailed = true;
+                rollbackError = rejected.reason;
+              }
+            }
           }
 
           if (!rollbackFailed && copiedByDonor.size > 0) {
+            const invalidatedTargetKeys = [];
             await Promise.all(
               [...copiedByDonor.entries()].map(async ([donorId, items]) => {
                 const stillLive = await availableOrNull(donorId).catch(
                   () => null,
                 );
                 if (!stillLive) {
-                  for (const { digest } of items) copiedDigests.delete(digest);
-                  const deletions = await Promise.allSettled(
-                    items.map(({ targetKey }) => store.delete(targetKey)),
-                  );
-                  const failed = deletions.find(
-                    (outcome) => outcome.status === "rejected",
-                  );
-                  if (failed) {
-                    rollbackFailed = true;
-                    rollbackError = failed.reason;
+                  for (const { digest, targetKey } of items) {
+                    copiedDigests.delete(digest);
+                    invalidatedTargetKeys.push(targetKey);
                   }
                 }
               }),
             );
+            if (invalidatedTargetKeys.length > 0) {
+              try {
+                await deleteKeysBatched(invalidatedTargetKeys);
+              } catch (deleteErr) {
+                rollbackFailed = true;
+                rollbackError = deleteErr;
+              }
+            }
           }
 
           if (rollbackFailed) {
@@ -1116,26 +1106,40 @@ export function createSiteService(
           });
         }
 
-        const writtenKeys = [];
-        for (let offset = 0; offset < validated.length; offset += 12) {
-          const batch = validated.slice(offset, offset + 12);
-          await Promise.all(
-            batch.map(async (item) => {
-              const key = keyFor(id, `blobs/${item.digest}`);
-              if (!(await store.create(key, item.bytes, item.contentType))) {
-                const existing = await store.get(key);
-                check(
-                  existing !== null &&
-                    (await sha256(existing)) === item.digest,
-                  "Uploaded object conflicts",
-                  409,
-                );
-              }
-              writtenKeys.push(key);
-            }),
-          );
+        const attemptedKeys = [];
+        try {
+          for (
+            let offset = 0;
+            offset < validated.length;
+            offset += SITE_STORAGE_BATCH_SIZE
+          ) {
+            const batch = validated.slice(
+              offset,
+              offset + SITE_STORAGE_BATCH_SIZE,
+            );
+            await Promise.all(
+              batch.map(async (item) => {
+                const key = keyFor(id, `blobs/${item.digest}`);
+                attemptedKeys.push(key);
+                if (!(await store.create(key, item.bytes, item.contentType))) {
+                  const existing = await store.get(key);
+                  check(
+                    existing !== null &&
+                      (await sha256(existing)) === item.digest,
+                    "Uploaded object conflicts",
+                    409,
+                  );
+                }
+              }),
+            );
+          }
+        } catch (writeError) {
+          if (attemptedKeys.length > 0) {
+            await rejectLateWrite(id, attemptedKeys);
+          }
+          throw writeError;
         }
-        await rejectLateWrite(id, writtenKeys);
+        await rejectLateWrite(id, attemptedKeys);
         return reply(204);
       }
 
@@ -1160,13 +1164,18 @@ export function createSiteService(
           verifySitePayloadBytes(data, item.contentType);
         }
         const key = keyFor(id, `blobs/${digest}`);
-        if (!(await store.create(key, data, matches[0].contentType))) {
-          const existing = await store.get(key);
-          check(
-            existing !== null && (await sha256(existing)) === digest,
-            "Uploaded object conflicts",
-            409,
-          );
+        try {
+          if (!(await store.create(key, data, matches[0].contentType))) {
+            const existing = await store.get(key);
+            check(
+              existing !== null && (await sha256(existing)) === digest,
+              "Uploaded object conflicts",
+              409,
+            );
+          }
+        } catch (writeError) {
+          await rejectLateWrite(id, key);
+          throw writeError;
         }
         await rejectLateWrite(id, key);
         return reply(204);

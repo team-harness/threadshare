@@ -1,9 +1,37 @@
 import { createHmac } from "node:crypto";
 
+export const OSS_READ_TIMEOUT_MS = 5_000;
+export const OSS_WRITE_TIMEOUT_MS = 30_000;
+
+function isDirectHostEndpoint(
+  hostname: string,
+  bucket: string,
+  environment: Record<string, string | undefined>,
+): boolean {
+  const lower = hostname.toLowerCase();
+  if (lower.startsWith(`${bucket.toLowerCase()}.`)) return true;
+  const rawCname = (
+    environment.THREADSHARE_OSS_CNAME ?? environment.CHAT_SHARE_OSS_CNAME
+  )
+    ?.trim()
+    .toLowerCase();
+  if (rawCname === "1" || rawCname === "true") return true;
+  if (lower === "localhost" || lower.endsWith(".localhost")) return true;
+  if (lower.startsWith("[") && lower.endsWith("]")) return true;
+  if (
+    /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(
+      lower,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function resolveOssBucketOrigin(
   environment: Record<string, string | undefined>,
   bucket: string,
-  region: string,
+  region = "",
 ): string {
   const rawEndpoint = (
     environment.THREADSHARE_OSS_ENDPOINT ?? environment.CHAT_SHARE_OSS_ENDPOINT
@@ -29,12 +57,15 @@ export function resolveOssBucketOrigin(
     ) {
       throw new Error("Invalid OSS endpoint configuration");
     }
-    const host = parsed.host.toLowerCase().startsWith(`${bucket.toLowerCase()}.`)
+    const host = isDirectHostEndpoint(parsed.hostname, bucket, environment)
       ? parsed.host
       : `${bucket}.${parsed.host}`;
     return `${parsed.protocol}//${host}`;
   }
 
+  if (!region) {
+    throw new Error("Document object storage is not configured");
+  }
   const rawInternal = (
     environment.THREADSHARE_OSS_INTERNAL ?? environment.CHAT_SHARE_OSS_INTERNAL
   )
@@ -51,6 +82,7 @@ export function resolveOssBucketOrigin(
 export function documentOssStore(
   environment: Record<string, string | undefined>,
   fetchImpl = fetch,
+  timeoutSignal: (milliseconds: number) => AbortSignal = AbortSignal.timeout,
 ) {
   const setting = (name: string) => {
     const value =
@@ -67,18 +99,34 @@ export function documentOssStore(
     query = "",
     createOnly = true,
     extraOssHeaders: Record<string, string> = {},
+    timeoutMs = method === "PUT" ? OSS_WRITE_TIMEOUT_MS : OSS_READ_TIMEOUT_MS,
   ) {
     const bucket = setting("BUCKET");
-    const region = setting("REGION");
+    const hasCustomEndpoint = Boolean(
+      (
+        environment.THREADSHARE_OSS_ENDPOINT ??
+        environment.CHAT_SHARE_OSS_ENDPOINT
+      )?.trim(),
+    );
+    const region = hasCustomEndpoint ? "" : setting("REGION");
     const date = new Date().toUTCString();
     const immutable = method === "PUT" && createOnly;
-    const ossHeaders: Record<string, string> = {
-      ...(immutable ? { "x-oss-forbid-overwrite": "true" } : {}),
-      ...extraOssHeaders,
-    };
-    const canonicalHeaders = Object.entries(ossHeaders)
-      .sort(([left], [right]) => left.toLowerCase().localeCompare(right.toLowerCase()))
-      .map(([name, val]) => `${name.toLowerCase()}:${val}\n`)
+    const ossHeaders: Record<string, string> = {};
+    if (immutable) {
+      ossHeaders["x-oss-forbid-overwrite"] = "true";
+    }
+    for (const [rawName, rawValue] of Object.entries(extraOssHeaders)) {
+      const normalizedName = rawName.trim().toLowerCase();
+      if (!normalizedName.startsWith("x-oss-")) {
+        throw new Error(`Invalid OSS header: ${rawName}`);
+      }
+      ossHeaders[normalizedName] = String(rawValue).trim();
+    }
+    const sortedOssHeaders = Object.entries(ossHeaders).sort(([left], [right]) =>
+      left < right ? -1 : left > right ? 1 : 0,
+    );
+    const canonicalHeaders = sortedOssHeaders
+      .map(([name, val]) => `${name}:${val}\n`)
       .join("");
     const resource = `/${bucket}/${key}`;
     const signature = createHmac("sha1", setting("ACCESS_KEY_SECRET"))
@@ -89,9 +137,7 @@ export function documentOssStore(
     const headers: Record<string, string> = {
       date,
       authorization: `OSS ${setting("ACCESS_KEY_ID")}:${signature}`,
-      ...Object.fromEntries(
-        Object.entries(ossHeaders).map(([name, val]) => [name.toLowerCase(), val]),
-      ),
+      ...Object.fromEntries(sortedOssHeaders),
     };
     if (contentType) headers["content-type"] = contentType;
     const origin = resolveOssBucketOrigin(environment, bucket, region);
@@ -102,7 +148,7 @@ export function documentOssStore(
       headers,
       body,
       redirect: "error",
-      signal: AbortSignal.timeout(5000),
+      signal: timeoutSignal(timeoutMs),
     });
   }
   const xmlText = (value: string) =>
@@ -118,7 +164,7 @@ export function documentOssStore(
           string,
           string
         >
-      )[entity];
+      )[entity.toLowerCase()];
     });
   return {
     async saveMaintenanceCursor(
@@ -132,6 +178,8 @@ export function documentOssStore(
         "application/json",
         "",
         false,
+        {},
+        OSS_READ_TIMEOUT_MS,
       );
       if (!response.ok) throw new Error("Unable to save maintenance cursor");
     },
@@ -148,7 +196,16 @@ export function documentOssStore(
       return true;
     },
     async create(key: string, value: string | Uint8Array, type: string) {
-      const response = await request("PUT", key, value, type);
+      const response = await request(
+        "PUT",
+        key,
+        value,
+        type,
+        "",
+        true,
+        {},
+        OSS_WRITE_TIMEOUT_MS,
+      );
       if (response.status === 409 || response.status === 412) {
         const error = await response.text();
         if (
@@ -162,10 +219,19 @@ export function documentOssStore(
     async copy(sourceKey: string, targetKey: string, type: string) {
       const bucket = setting("BUCKET");
       const copySource = `/${bucket}/${sourceKey.split("/").map(encodeURIComponent).join("/")}`;
-      const response = await request("PUT", targetKey, undefined, type, "", true, {
-        "x-oss-copy-source": copySource,
-        "x-oss-metadata-directive": "REPLACE",
-      });
+      const response = await request(
+        "PUT",
+        targetKey,
+        undefined,
+        type,
+        "",
+        true,
+        {
+          "x-oss-copy-source": copySource,
+          "x-oss-metadata-directive": "REPLACE",
+        },
+        OSS_WRITE_TIMEOUT_MS,
+      );
       if (response.status === 404) return false;
       const body = await response.text();
       if (response.status === 409 || response.status === 412) {

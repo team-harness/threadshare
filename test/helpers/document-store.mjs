@@ -9,11 +9,14 @@ export function memoryStore() {
       return data.has(key);
     },
     async create(key, value) {
+      const resolved =
+        typeof value === "string"
+          ? new TextEncoder().encode(value)
+          : value && typeof value.getReader === "function"
+            ? new Uint8Array(await new Response(value).arrayBuffer())
+            : value;
       if (data.has(key)) return false;
-      data.set(
-        key,
-        typeof value === "string" ? new TextEncoder().encode(value) : value,
-      );
+      data.set(key, resolved);
       return true;
     },
     async copy(sourceKey, targetKey) {

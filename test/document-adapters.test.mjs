@@ -88,7 +88,11 @@ function ossFetch(store) {
     const immutable = headers["x-oss-forbid-overwrite"] === "true";
     const canonicalOssHeaders = Object.entries(headers)
       .filter(([name]) => name.toLowerCase().startsWith("x-oss-"))
-      .sort(([left], [right]) => left.toLowerCase().localeCompare(right.toLowerCase()))
+      .sort(([left], [right]) => {
+        const a = left.toLowerCase();
+        const b = right.toLowerCase();
+        return a < b ? -1 : a > b ? 1 : 0;
+      })
       .map(([name, val]) => `${name.toLowerCase()}:${val}\n`)
       .join("");
     const signed = [
@@ -1012,4 +1016,198 @@ test("Worker R2, FC internal OSS, and FC native custom-endpoint OSS support TSB1
 test("OSS CopyObject rejects 200 responses missing ETag", async () => {
   const store = documentOssStore(env, async () => new Response("<CopyObjectResult></CopyObjectResult>", { status: 200 }));
   await assert.rejects(store.copy("sites/a/blobs/1", "sites/b/blobs/1", "image/png"), /invalid CopyObjectResult/);
+});
+
+test("documentR2Store.copy streams source.body directly without buffering and guards null source.body", async () => {
+  const { documentR2Store } = await import("../src/document-r2-store.mjs");
+  const sourceStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 2, 3]));
+      controller.close();
+    },
+  });
+  let observedPutValue = null;
+  let canceledOnConflict = false;
+  const conflictStream = new ReadableStream({
+    cancel() {
+      canceledOnConflict = true;
+    },
+  });
+  const bucket = {
+    async get(key) {
+      if (key === "missing") return null;
+      if (key === "bodyless") return { body: null };
+      if (key === "conflict-src") return { body: conflictStream };
+      return { body: sourceStream };
+    },
+    async put(key, value) {
+      if (key === "conflict-dst") return null;
+      observedPutValue = value;
+      return { key };
+    },
+  };
+  const r2Store = documentR2Store(bucket);
+  assert.equal(await r2Store.copy("missing", "dst", "image/png"), false);
+  assert.equal(await r2Store.copy("bodyless", "dst", "image/png"), false);
+  assert.equal(await r2Store.copy("conflict-src", "conflict-dst", "image/png"), false);
+  assert.equal(canceledOnConflict, true);
+  assert.equal(await r2Store.copy("live-src", "dst", "image/png"), true);
+  assert.equal(observedPutValue, sourceStream, "must pass ReadableStream straight to bucket.put");
+});
+
+test("OSS store uses 30s write/copy vs 5s read/head/delete timeouts and supports REGION-free custom endpoints, CNAMEs, and loopback hosts", async () => {
+  const {
+    OSS_READ_TIMEOUT_MS,
+    OSS_WRITE_TIMEOUT_MS,
+    resolveOssBucketOrigin,
+  } = await import("../fc/document-oss-store.ts");
+
+  assert.equal(OSS_READ_TIMEOUT_MS, 5_000);
+  assert.equal(OSS_WRITE_TIMEOUT_MS, 30_000);
+
+  // Endpoint origin resolution across standard regional endpoint, pre-prefixed host, CNAME, localhost, IPv4, and IPv6
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "oss-cn-hangzhou-internal.aliyuncs.com" }, "my-bucket"),
+    "https://my-bucket.oss-cn-hangzhou-internal.aliyuncs.com",
+  );
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "my-bucket.oss-cn-hangzhou.aliyuncs.com" }, "my-bucket"),
+    "https://my-bucket.oss-cn-hangzhou.aliyuncs.com",
+  );
+  assert.equal(
+    resolveOssBucketOrigin(
+      { THREADSHARE_OSS_ENDPOINT: "https://oss-cname.example.com", THREADSHARE_OSS_CNAME: "1" },
+      "my-bucket",
+    ),
+    "https://oss-cname.example.com",
+  );
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "http://127.0.0.1:9000" }, "my-bucket"),
+    "http://127.0.0.1:9000",
+  );
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "http://localhost:9000" }, "my-bucket"),
+    "http://localhost:9000",
+  );
+  assert.equal(
+    resolveOssBucketOrigin({ THREADSHARE_OSS_ENDPOINT: "http://[::1]:9000" }, "my-bucket"),
+    "http://[::1]:9000",
+  );
+
+  // REGION-free custom CNAME endpoint + timeout tiering verification across all operations
+  const backing = memoryStore();
+  const baseOss = ossFetch(backing);
+  const observedTimeouts = [];
+  const observedOrigins = new Set();
+  const regionFreeEnv = {
+    THREADSHARE_OSS_BUCKET: "test",
+    THREADSHARE_OSS_ENDPOINT: "https://oss-cname.example.com",
+    THREADSHARE_OSS_CNAME: "true",
+    THREADSHARE_OSS_ACCESS_KEY_ID: "id",
+    THREADSHARE_OSS_ACCESS_KEY_SECRET: "secret",
+  };
+  const oss = documentOssStore(
+    regionFreeEnv,
+    async (url, opts) => {
+      observedOrigins.add(new URL(url).origin);
+      const target = new URL(url);
+      const key = decodeURIComponent(target.pathname.slice(1));
+      if (opts.method === "PUT" && opts.headers["x-oss-forbid-overwrite"] !== "true") {
+        backing.data.set(key, new TextEncoder().encode(String(opts.body)));
+        return new Response(null, { status: 200 });
+      }
+      return baseOss(url, opts);
+    },
+    (ms) => {
+      observedTimeouts.push(ms);
+      return AbortSignal.timeout(ms);
+    },
+  );
+
+  assert.equal(await oss.create("sites/s1/blobs/a", "hello", "text/plain"), true);
+  assert.equal(await oss.copy("sites/s1/blobs/a", "sites/s2/blobs/a", "text/plain"), true);
+  assert.equal(await oss.head("sites/s2/blobs/a"), true);
+  assert.deepEqual(await oss.get("sites/s2/blobs/a"), new TextEncoder().encode("hello"));
+  assert.deepEqual((await oss.list("sites/s2/", null, 10)).keys, ["sites/s2/blobs/a"]);
+  await oss.saveMaintenanceCursor("sites/s2/", "site-maintenance-cursor.json");
+  await oss.delete("sites/s2/blobs/a");
+
+  assert.deepEqual([...observedOrigins], ["https://oss-cname.example.com"]);
+  assert.deepEqual(observedTimeouts, [
+    OSS_WRITE_TIMEOUT_MS, // create
+    OSS_WRITE_TIMEOUT_MS, // copy
+    OSS_READ_TIMEOUT_MS, // head
+    OSS_READ_TIMEOUT_MS, // get
+    OSS_READ_TIMEOUT_MS, // list
+    OSS_READ_TIMEOUT_MS, // saveMaintenanceCursor
+    OSS_READ_TIMEOUT_MS, // delete
+  ]);
+
+  // FC /api/v1/shares handler also operates without THREADSHARE_OSS_REGION and applies tiered 30s write / 5s read+delete timeouts
+  const shareTimeouts = [];
+  const shareObjects = new Map();
+  const revokeToken = Buffer.alloc(32, 17).toString("base64url");
+  const revokeDigest = Buffer.from(await sha256(revokeToken), "hex").toString("base64url");
+  const fcHandler = createHandler({
+    environment: regionFreeEnv,
+    timeoutSignal: (ms) => {
+      shareTimeouts.push(ms);
+      return AbortSignal.timeout(ms);
+    },
+    fetchImpl: async (url, init = {}) => {
+      const parsed = new URL(url);
+      assert.equal(parsed.origin, "https://oss-cname.example.com");
+      assert.equal(init.redirect, "error");
+      assert.ok(init.signal instanceof AbortSignal);
+      const key = parsed.pathname.slice(1);
+      if (init.method === "PUT") {
+        shareObjects.set(key, init.body);
+        return new Response(null, { status: 200 });
+      }
+      if (init.method === "DELETE") {
+        shareObjects.delete(key);
+        return new Response(null, { status: 204 });
+      }
+      const saved = shareObjects.get(key);
+      return saved
+        ? new Response(saved, { status: 200, headers: { "content-type": "application/json" } })
+        : new Response("missing", { status: 404 });
+    },
+  });
+  const sharePost = await fcHandler({
+    httpMethod: "POST",
+    rawPath: "/api/v1/shares",
+    headers: {
+      host: "test.local",
+      "content-type": "application/json",
+      "x-threadshare-revoke-token-sha256": revokeDigest,
+    },
+    body: JSON.stringify({
+      format: "threadshare-history@v1",
+      schemaVersion: 1,
+      exportedAt: "2026-12-08T00:00:00.000Z",
+      conversation: { id: "c1", title: "Timeout Parity" },
+      entries: [],
+    }),
+  });
+  assert.equal(sharePost.statusCode, 201);
+  const { id: createdShareId } = JSON.parse(sharePost.body);
+  const shareGet = await fcHandler({
+    httpMethod: "GET",
+    rawPath: `/api/v1/shares/${createdShareId}`,
+    headers: { host: "test.local" },
+  });
+  assert.equal(shareGet.statusCode, 200);
+  const shareDelete = await fcHandler({
+    httpMethod: "DELETE",
+    rawPath: `/api/v1/shares/${createdShareId}`,
+    headers: { host: "test.local", authorization: `Bearer ${revokeToken}` },
+  });
+  assert.equal(shareDelete.statusCode, 204);
+  assert.deepEqual(shareTimeouts, [
+    OSS_WRITE_TIMEOUT_MS, // saveHistory PUT
+    OSS_READ_TIMEOUT_MS,  // loadHistory GET
+    OSS_READ_TIMEOUT_MS,  // revokeHistory GET
+    OSS_READ_TIMEOUT_MS,  // revokeHistory DELETE
+  ]);
 });

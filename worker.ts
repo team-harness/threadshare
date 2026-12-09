@@ -37,7 +37,7 @@ interface ChatShareBucket {
   head?(key: string): Promise<object | null>;
   put(
     key: string,
-    value: string | Uint8Array,
+    value: string | Uint8Array | ReadableStream<Uint8Array>,
     options: { httpMetadata: { contentType: string }; onlyIf?: { etagDoesNotMatch: string } },
   ): Promise<any>;
   delete(key: string): Promise<void>;

@@ -1802,3 +1802,261 @@ test("aborts draft fail-closed on uncertain copy throw (including late remote co
   await sweepSites(customStore);
   assert.equal(await base.head(`sites/${abortedDraftId}/blobs/${d1}`), false);
 });
+
+test("enforces concurrent reuse copy byte budget, batches deletes <=12 in rejectLateWrite & donor rollback, runs rejectLateWrite on mid-bundle batch failure, and rejects double-gzip or trailing-garbage gzip bundles", async () => {
+  const {
+    SITE_BUNDLE_GZIP_CONTENT_TYPE,
+    SITE_REUSE_HEADER,
+    compressGzipBytes,
+    decompressGzipBounded,
+    encodeSiteBlobBundle,
+  } = await import("../src/site-model.mjs");
+
+  // 1) Concurrent reuse copy byte budget: oversized (>budget) runs at concurrency 1, medium respects byte cap, small runs concurrently
+  {
+    const base = memoryStore();
+    const bytesByKey = new Map();
+    let activeCopies = 0;
+    let activeCopyBytes = 0;
+    let maxObservedCopiesOnOversized = 0;
+    let maxObservedBudgetedBytes = 0;
+    let maxObservedSmallConcurrency = 0;
+
+    const budgetedStore = {
+      ...base,
+      maxReuseConcurrency: 4,
+      maxReuseInflightBytes: 2048,
+      async copy(src, dst) {
+        const size = bytesByKey.get(src) ?? 0;
+        activeCopies += 1;
+        activeCopyBytes += size;
+        if (size > 2048) {
+          maxObservedCopiesOnOversized = Math.max(maxObservedCopiesOnOversized, activeCopies);
+        } else {
+          maxObservedBudgetedBytes = Math.max(maxObservedBudgetedBytes, activeCopyBytes);
+          if (size <= 256) {
+            maxObservedSmallConcurrency = Math.max(maxObservedSmallConcurrency, activeCopies);
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 8));
+        try {
+          return await base.copy(src, dst);
+        } finally {
+          activeCopies -= 1;
+          activeCopyBytes -= size;
+        }
+      },
+    };
+    const svc = createSiteService(budgetedStore);
+    const oversized = Buffer.concat([png, Buffer.alloc(3000, 0x11)]);
+    const medA = Buffer.concat([png, Buffer.alloc(1200, 0x22)]);
+    const medB = Buffer.concat([png, Buffer.alloc(1200, 0x33)]);
+    const smallItems = await Promise.all(
+      Array.from({ length: 6 }, async (_, idx) => {
+        const buf = Buffer.from(`<!doctype html><title>Page ${idx}</title><p>${idx}</p>`, "utf8");
+        return {
+          path: idx === 0 ? "index.html" : `p${idx}.html`,
+          bytes: buf,
+          sha256: await sha256(buf),
+          contentType: "text/html; charset=utf-8",
+        };
+      }),
+    );
+    const dOver = await sha256(oversized);
+    const dMedA = await sha256(medA);
+    const dMedB = await sha256(medB);
+    const allBlobs = [
+      ...smallItems,
+      { path: "over.png", bytes: oversized, sha256: dOver, contentType: "image/png" },
+      { path: "med-a.png", bytes: medA, sha256: dMedA, contentType: "image/png" },
+      { path: "med-b.png", bytes: medB, sha256: dMedB, contentType: "image/png" },
+    ];
+    const declFiles = allBlobs.map((b) => ({
+      path: b.path,
+      sha256: b.sha256,
+      bytes: b.bytes.length,
+      contentType: b.contentType,
+    }));
+
+    const donor = await (await svc(new Request("https://test.local/api/v1/sites/uploads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Donor", entry: "index.html", files: declFiles }),
+    }))).json();
+    for (const item of allBlobs) {
+      bytesByKey.set(`sites/${donor.id}/blobs/${item.sha256}`, item.bytes.length);
+    }
+    const donorBundle = await compressGzipBytes(
+      encodeSiteBlobBundle(allBlobs.map((b) => ({ sha256: b.sha256, bytes: b.bytes }))),
+    );
+    assert.equal((await svc(new Request(`https://test.local/api/v1/sites/${donor.id}/uploads/bundle`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${donor.uploadToken}`, "content-type": SITE_BUNDLE_GZIP_CONTENT_TYPE },
+      body: donorBundle,
+    }))).status, 204);
+    assert.equal((await svc(new Request(`https://test.local/api/v1/sites/${donor.id}/publish`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${donor.uploadToken}` },
+    }))).status, 201);
+
+    const reused = await (await svc(new Request("https://test.local/api/v1/sites/uploads", {
+      method: "POST",
+      headers: { "content-type": "application/json", [SITE_REUSE_HEADER]: donor.id },
+      body: JSON.stringify({ title: "Reused", entry: "index.html", files: declFiles }),
+    }))).json();
+    assert.deepEqual(reused.missingSha256s, []);
+    assert.equal(maxObservedCopiesOnOversized, 1, "oversized blob must copy at concurrency 1");
+    assert.ok(maxObservedBudgetedBytes <= 2048, `in-flight copy bytes (${maxObservedBudgetedBytes}) must stay within budget`);
+    assert.ok(maxObservedSmallConcurrency >= 2, "small blobs should still copy concurrently within budget");
+  }
+
+  // 2) Bounded batched deletes (<=12) on donor invalidation rollback AND mid-bundle partial failure rejectLateWrite
+  {
+    let clock = Date.parse("2026-12-08T15:00:00.000Z");
+    const base = memoryStore();
+    let activeDeletes = 0;
+    let peakDeletes = 0;
+    let expireDonorAfterCopies = false;
+    let copiesDone = 0;
+    let triggerRevokeAndConflictAtCreate = 0;
+    let createsSeen = 0;
+    let revokeTargetId = null;
+
+    const trackedStore = {
+      ...base,
+      async create(key, value, contentType) {
+        if (triggerRevokeAndConflictAtCreate > 0 && key.includes("/blobs/")) {
+          createsSeen += 1;
+          if (createsSeen === triggerRevokeAndConflictAtCreate) {
+            await base.create(
+              `sites/${revokeTargetId}/revoked.json`,
+              JSON.stringify({ revokedAt: new Date(clock).toISOString() }),
+            );
+            // Plant conflicting bytes at this batch-2 key so batch 2 throws 409 after batch 1 succeeded
+            await base.create(key, new Uint8Array([0xff, 0x00, 0xff]));
+            return false;
+          }
+        }
+        return base.create(key, value, contentType);
+      },
+      async copy(src, dst) {
+        const ok = await base.copy(src, dst);
+        copiesDone += 1;
+        if (expireDonorAfterCopies && copiesDone === 28) {
+          clock += 120_000;
+        }
+        return ok;
+      },
+      async delete(key) {
+        activeDeletes += 1;
+        peakDeletes = Math.max(peakDeletes, activeDeletes);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        try {
+          return await base.delete(key);
+        } finally {
+          activeDeletes -= 1;
+        }
+      },
+    };
+
+    const svc = createSiteService(trackedStore, { now: () => clock });
+    const manyBlobs = await Promise.all(
+      Array.from({ length: 28 }, async (_, idx) => {
+        const raw = Buffer.from(`<!doctype html><title>Item ${idx}</title><p>Body ${idx}</p>`, "utf8");
+        return {
+          path: idx === 0 ? "index.html" : `item-${idx}.html`,
+          bytes: raw,
+          sha256: await sha256(raw),
+          contentType: "text/html; charset=utf-8",
+        };
+      }),
+    );
+    const declFiles = manyBlobs.map((b) => ({
+      path: b.path,
+      sha256: b.sha256,
+      bytes: b.bytes.length,
+      contentType: b.contentType,
+    }));
+
+    const donorUp = await (await svc(new Request("https://test.local/api/v1/sites/uploads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Donor 28", entry: "index.html", files: declFiles, expiresInSeconds: 60 }),
+    }))).json();
+    const fullBundle = await compressGzipBytes(
+      encodeSiteBlobBundle(manyBlobs.map((b) => ({ sha256: b.sha256, bytes: b.bytes }))),
+    );
+    assert.equal((await svc(new Request(`https://test.local/api/v1/sites/${donorUp.id}/uploads/bundle`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${donorUp.uploadToken}`, "content-type": SITE_BUNDLE_GZIP_CONTENT_TYPE },
+      body: fullBundle,
+    }))).status, 204);
+    assert.equal((await svc(new Request(`https://test.local/api/v1/sites/${donorUp.id}/publish`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${donorUp.uploadToken}` },
+    }))).status, 201);
+
+    // Donor expires right as 28 copies finish -> rollback deletes all 28 target keys in bounded batches <= 12
+    expireDonorAfterCopies = true;
+    copiesDone = 0;
+    peakDeletes = 0;
+    const rolledBackUp = await (await svc(new Request("https://test.local/api/v1/sites/uploads", {
+      method: "POST",
+      headers: { "content-type": "application/json", [SITE_REUSE_HEADER]: donorUp.id },
+      body: JSON.stringify({ title: "Rollback 28", entry: "index.html", files: declFiles }),
+    }))).json();
+    assert.equal(rolledBackUp.missingSha256s.length, 28);
+    assert.ok(peakDeletes >= 1 && peakDeletes <= 12, `donor rollback delete concurrency (${peakDeletes}) must stay <= 12`);
+
+    // Mid-bundle batch failure (batch 1 of 12 succeeds, revoke happens + batch 2 conflicts on 15th blob):
+    // catch block runs rejectLateWrite in bounded batches <= 12, purging batch 1 blobs and returning 404!
+    expireDonorAfterCopies = false;
+    peakDeletes = 0;
+    createsSeen = 0;
+    revokeTargetId = rolledBackUp.id;
+    triggerRevokeAndConflictAtCreate = 15;
+    const midFailRes = await svc(new Request(`https://test.local/api/v1/sites/${rolledBackUp.id}/uploads/bundle`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${rolledBackUp.uploadToken}`, "content-type": SITE_BUNDLE_GZIP_CONTENT_TYPE },
+      body: fullBundle,
+    }));
+    triggerRevokeAndConflictAtCreate = 0;
+    assert.equal(midFailRes.status, 404);
+    assert.ok(peakDeletes >= 1 && peakDeletes <= 12, `rejectLateWrite delete concurrency (${peakDeletes}) must stay <= 12`);
+    const leftoverBlobs = [...base.data.keys()].filter((k) => k.startsWith(`sites/${rolledBackUp.id}/blobs/`));
+    assert.deepEqual(leftoverBlobs, [], "rejectLateWrite on mid-batch failure must purge earlier batch blobs");
+
+    // 3) Double-gzip content-type + content-encoding is rejected with 415
+    const freshUp = await (await svc(new Request("https://test.local/api/v1/sites/uploads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Encoding Check", entry: "index.html", files: [declFiles[0]] }),
+    }))).json();
+    const doubleGzipRes = await svc(new Request(`https://test.local/api/v1/sites/${freshUp.id}/uploads/bundle`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${freshUp.uploadToken}`,
+        "content-type": SITE_BUNDLE_GZIP_CONTENT_TYPE,
+        "content-encoding": "gzip",
+      },
+      body: fullBundle,
+    }));
+    assert.equal(doubleGzipRes.status, 415);
+  }
+
+  // 4) decompressGzipBounded surfaces writable-side trailing-garbage errors as 400 and aborts on 413
+  {
+    const validGz = await compressGzipBytes(new TextEncoder().encode("hello bundle"));
+    const withTrailingGarbage = new Uint8Array(validGz.byteLength + 16);
+    withTrailingGarbage.set(validGz, 0);
+    withTrailingGarbage.set(new Uint8Array(16).fill(0xde), validGz.byteLength);
+    await assert.rejects(
+      decompressGzipBounded(withTrailingGarbage, 1024),
+      (err) => err.status === 400 && /Invalid gzip site bundle/.test(err.message),
+    );
+    await assert.rejects(
+      decompressGzipBounded(validGz, 4),
+      (err) => err.status === 413 && /exceeds size limit/.test(err.message),
+    );
+  }
+});

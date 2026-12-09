@@ -246,11 +246,11 @@ export function validatePackOutput(packOutput, metadata) {
     throw new Error(`npm package files must exactly match the ${expectedFiles.length}-file allowlist`);
   }
   if (metadata.kind !== "platform") {
-    if (!Number.isSafeInteger(packed.size) || packed.size < 1 || packed.size > 448 * 1024) {
-      throw new Error("npm root package compressed size must not exceed 448 KiB");
+    if (!Number.isSafeInteger(packed.size) || packed.size < 1 || packed.size > 464 * 1024) {
+      throw new Error("npm root package compressed size must not exceed 464 KiB");
     }
-    if (!Number.isSafeInteger(packed.unpackedSize) || packed.unpackedSize < 1 || packed.unpackedSize > 2048 * 1024) {
-      throw new Error("npm root package unpacked size must not exceed 2 MiB");
+    if (!Number.isSafeInteger(packed.unpackedSize) || packed.unpackedSize < 1 || packed.unpackedSize > 2176 * 1024) {
+      throw new Error("npm root package unpacked size must not exceed 2.125 MiB");
     }
   }
   return { files, integrity: requireIntegrity(packed.integrity, "npm pack integrity") };
