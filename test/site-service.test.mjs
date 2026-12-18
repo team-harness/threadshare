@@ -286,6 +286,15 @@ test("publishes multi-page static sites, deduplicates blobs, enforces path-scope
   const csp = entryPage.headers.get("content-security-policy") ?? "";
   assert.match(csp, /sandbox allow-scripts allow-forms/);
   assert.ok(csp.includes(`https://test.local${prefix}/`));
+  assert.ok(
+    csp.includes(
+      `media-src data: blob: https://test.local${prefix}/ https://loop-doc.maiforce.com;`,
+    ),
+  );
+  assert.ok(
+    csp.includes(`connect-src https://test.local${prefix}/;`),
+    "trusted media origin must not widen connect-src",
+  );
   assert.match(csp, /frame-ancestors 'none'/);
   assert.equal(entryPage.headers.get("access-control-allow-origin"), "*");
   assert.equal(
