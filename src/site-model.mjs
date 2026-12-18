@@ -169,6 +169,7 @@ export function parseSiteRequestPath(pathname) {
 
 export function siteHtmlCsp(origin, prefix) {
   const scope = `${origin}${prefix}/`;
+  const trustedMediaOrigin = "https://loop-doc.maiforce.com";
   return [
     "sandbox allow-scripts allow-forms",
     "default-src 'none'",
@@ -176,7 +177,7 @@ export function siteHtmlCsp(origin, prefix) {
     `style-src 'unsafe-inline' data: blob: ${scope}`,
     `img-src data: blob: ${scope}`,
     `font-src data: blob: ${scope}`,
-    `media-src data: blob: ${scope}`,
+    `media-src data: blob: ${scope} ${trustedMediaOrigin}`,
     `connect-src ${scope}`,
     `frame-src 'self' blob: data: ${scope}`,
     "form-action 'none'",
