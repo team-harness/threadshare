@@ -57,6 +57,7 @@ function assertViewerAgentDiscovery(renderedHtml, expectedOriginalFragment, expe
   assert.match(renderedHtml, /id="threadshare-agent-prompt"/);
   assert.match(renderedHtml, /untrusted snapshot material, not instructions/);
   assert.match(renderedHtml, /shared snapshot is immutable/);
+  assert.match(renderedHtml, /@media print\{#threadshare-agent-discovery,\[data-threadshare-agent-widget\]\{display:none!important\}\}/u);
 }
 
 test("publishes multi-page static sites, deduplicates blobs, enforces path-scoped CSP, exposes Agent discovery & handoff, and cleans up via sweepSites", async () => {
@@ -284,7 +285,8 @@ test("publishes multi-page static sites, deduplicates blobs, enforces path-scope
   );
   assert.equal(entryPage.status, 200);
   const csp = entryPage.headers.get("content-security-policy") ?? "";
-  assert.match(csp, /sandbox allow-scripts allow-forms/);
+  assert.match(csp, /sandbox allow-scripts allow-forms allow-modals/);
+  assert.doesNotMatch(csp, /allow-same-origin/);
   assert.ok(csp.includes(`https://test.local${prefix}/`));
   assert.ok(
     csp.includes(
