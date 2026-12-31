@@ -284,7 +284,8 @@ test("publishes multi-page static sites, deduplicates blobs, enforces path-scope
   );
   assert.equal(entryPage.status, 200);
   const csp = entryPage.headers.get("content-security-policy") ?? "";
-  assert.match(csp, /sandbox allow-scripts allow-forms/);
+  assert.match(csp, /sandbox allow-scripts allow-forms allow-modals/);
+  assert.doesNotMatch(csp, /allow-same-origin/);
   assert.ok(csp.includes(`https://test.local${prefix}/`));
   assert.ok(
     csp.includes(

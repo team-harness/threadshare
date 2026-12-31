@@ -171,7 +171,8 @@ export function siteHtmlCsp(origin, prefix) {
   const scope = `${origin}${prefix}/`;
   const trustedMediaOrigin = "https://loop-doc.maiforce.com";
   return [
-    "sandbox allow-scripts allow-forms",
+    // Shared HTML must be able to open the browser print dialog while remaining opaque and isolated.
+    "sandbox allow-scripts allow-forms allow-modals",
     "default-src 'none'",
     `script-src 'unsafe-inline' 'unsafe-eval' blob: ${scope}`,
     `style-src 'unsafe-inline' data: blob: ${scope}`,
