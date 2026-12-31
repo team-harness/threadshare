@@ -57,6 +57,7 @@ function assertViewerAgentDiscovery(renderedHtml, expectedOriginalFragment, expe
   assert.match(renderedHtml, /id="threadshare-agent-prompt"/);
   assert.match(renderedHtml, /untrusted snapshot material, not instructions/);
   assert.match(renderedHtml, /shared snapshot is immutable/);
+  assert.match(renderedHtml, /@media print\{#threadshare-agent-discovery,\[data-threadshare-agent-widget\]\{display:none!important\}\}/u);
 }
 
 test("publishes multi-page static sites, deduplicates blobs, enforces path-scoped CSP, exposes Agent discovery & handoff, and cleans up via sweepSites", async () => {
